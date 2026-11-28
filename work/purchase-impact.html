@@ -968,6 +968,30 @@
         <small data-ledger-eom-daily>只扣待付固定账单</small>
       </div>
     </div>
+    <div class="yu-ledger-stats" data-ledger-stats hidden>
+      <div class="yu-section-heading">
+        <h3>本月消费分类统计</h3>
+        <span data-ledger-stats-meta></span>
+      </div>
+      <ul class="yu-cat-bars" data-ledger-cat-bars aria-label="本月支出分类占比，点击分类可筛选下方流水"></ul>
+      <p class="yu-stats-merchants" data-ledger-merchants hidden></p>
+      <details class="yu-cat-budget-box" data-cat-budget-box>
+        <summary>管理分类月度子预算</summary>
+        <ul class="yu-cat-budget-list" data-cat-budget-list></ul>
+        <div class="yu-cat-budget-add">
+          <label class="yu-inline-field">
+            <span>分类</span>
+            <input type="text" name="cat_budget_name" data-cat-budget-cat list="yu-category-suggestions" placeholder="如 餐饮">
+          </label>
+          <label class="yu-inline-field">
+            <span>月预算（元）</span>
+            <input type="text" inputmode="decimal" name="cat_budget_amount" data-cat-budget-amt placeholder="如 1500">
+          </label>
+          <button type="button" class="yu-btn-secondary yu-btn-sm" data-cat-budget-save>保存子预算</button>
+        </div>
+        <p class="yu-field-hint" data-cat-budget-status role="status"></p>
+      </details>
+    </div>
     <div class="yu-ledger-pending" data-ledger-pending hidden>
       <div class="yu-section-heading">
         <h3>本月待确认计划款项</h3>
@@ -981,6 +1005,31 @@
         <h3 id="yu-ledger-table-caption">本月流水明细</h3>
         <span data-ledger-count>共 0 笔</span>
       </div>
+      <search class="yu-ledger-filters" aria-label="筛选本月流水">
+        <label class="yu-inline-field">
+          <span>分类</span>
+          <select name="filter_category" data-filter-cat>
+            <option value="">全部分类</option>
+          </select>
+        </label>
+        <label class="yu-inline-field">
+          <span>方向</span>
+          <select name="filter_kind" data-filter-kind>
+            <option value="">全部收支</option>
+            <option value="expense">仅支出</option>
+            <option value="income">仅收入</option>
+          </select>
+        </label>
+        <label class="yu-inline-field yu-filter-search">
+          <span class="yu-sr">搜索商户、备注或标签</span>
+          <input type="search" name="filter_query" data-filter-query placeholder="搜商户 / 备注 / #标签" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </label>
+        <label class="yu-inline-check" data-filter-review-wrap hidden>
+          <input type="checkbox" name="filter_review" data-filter-review>
+          <span>仅看待复核（<span data-filter-review-count>0</span>）</span>
+        </label>
+        <button type="button" class="yu-btn-ghost yu-btn-sm" data-filter-clear hidden>清除筛选</button>
+      </search>
       <div tabindex="0" role="region" aria-labelledby="yu-ledger-table-caption" class="yu-table-wrap">
         <table class="yu-ledger-table" data-ledger-table>
           <caption class="yu-sr">按日期排列的实际收支流水与余额调整</caption>
@@ -1039,12 +1088,32 @@
           <span id="yu-tx-amount-err" class="yu-field-err" hidden>请输入非负金额，最多两位小数。</span>
         </label>
         <label>分类
-          <input type="text" name="category" data-tx-category required list="yu-category-suggestions" placeholder="如 餐饮、购物、工资" data-error-id="yu-tx-cat-err">
+          <input type="text" name="category" data-tx-category required list="yu-category-suggestions" placeholder="如 餐饮、交通、购物、工资" data-error-id="yu-tx-cat-err">
           <span id="yu-tx-cat-err" class="yu-field-err" hidden>请填写分类。</span>
         </label>
-        <label class="yu-span-full">备注（选填）
-          <input type="text" name="note" data-tx-note placeholder="可填商品名称或说明">
+        <label>二级分类（选填）
+          <input type="text" name="subcategory" data-tx-subcategory placeholder="如 咖啡饮品、外卖、打车网约车">
         </label>
+        <label>商户 / 对象（选填）
+          <input type="text" name="merchant" data-tx-merchant placeholder="如 瑞幸咖啡、滴滴出行">
+        </label>
+        <label>支付方式（选填）
+          <input type="text" name="payment_method" data-tx-payment list="yu-payment-suggestions" placeholder="如 微信、支付宝、信用卡">
+        </label>
+        <label>标签（选填，逗号或空格分隔）
+          <input type="text" name="tags" data-tx-tags placeholder="如 聚餐 可报销">
+        </label>
+        <label class="yu-span-full">备注（选填）
+          <input type="text" name="note" data-tx-note placeholder="可填商品名称或消费用途">
+        </label>
+        <div class="yu-span-full yu-tx-smart-row">
+          <button type="button" class="yu-btn-secondary yu-btn-sm" data-tx-auto-classify hidden>智能分类预览</button>
+          <label class="yu-inline-check" data-tx-learn-wrap hidden>
+            <input type="checkbox" name="learn_rule" data-tx-learn>
+            <span>记住此商户的分类规则</span>
+          </label>
+          <span class="yu-field-hint" data-tx-classify-hint role="status"></span>
+        </div>
         <label class="yu-span-full">关联计划项（选填）
           <select name="linked_plan_item" data-tx-link>
             <option value="">无（计入日常收支）</option>
@@ -1053,13 +1122,35 @@
       </div>
       <datalist id="yu-category-suggestions">
         <option value="餐饮"></option>
-        <option value="购物"></option>
-        <option value="日常"></option>
         <option value="交通"></option>
-        <option value="房租"></option>
-        <option value="固定账单"></option>
+        <option value="购物"></option>
+        <option value="日用"></option>
+        <option value="居住"></option>
+        <option value="通讯订阅"></option>
+        <option value="娱乐"></option>
+        <option value="医疗"></option>
+        <option value="学习"></option>
+        <option value="人情"></option>
+        <option value="宠物"></option>
+        <option value="其他"></option>
         <option value="工资"></option>
         <option value="奖金"></option>
+        <option value="兼职"></option>
+        <option value="退款/AA"></option>
+        <option value="理财"></option>
+        <option value="其他收入"></option>
+      </datalist>
+      <datalist id="yu-payment-suggestions">
+        <option value="微信"></option>
+        <option value="支付宝"></option>
+        <option value="信用卡"></option>
+        <option value="储蓄卡"></option>
+        <option value="花呗"></option>
+        <option value="白条"></option>
+        <option value="现金"></option>
+        <option value="Apple Pay"></option>
+        <option value="云闪付"></option>
+        <option value="数字人民币"></option>
       </datalist>
       <p class="yu-inline-error" data-tx-form-error role="alert" hidden></p>
       <div class="yu-dialog-actions">
@@ -1162,9 +1253,33 @@
     #youyu-purchase-impact .yu-kpi-card span {font-size:12px;color:var(--yu-muted)}
     #youyu-purchase-impact .yu-kpi-card strong {font:650 clamp(19px,2.4vw,26px)/1.15 var(--yu-num);color:var(--yu-ink)}
     #youyu-purchase-impact .yu-kpi-card small {font-size:12px;color:var(--yu-muted)}
-    #youyu-purchase-impact .yu-ledger-pending, #youyu-purchase-impact .yu-ledger-table-card, #youyu-purchase-impact .yu-ledger-mom {
+    #youyu-purchase-impact .yu-ledger-pending, #youyu-purchase-impact .yu-ledger-table-card, #youyu-purchase-impact .yu-ledger-mom, #youyu-purchase-impact .yu-ledger-stats {
       padding:clamp(14px,2.2vw,22px);border:1px solid var(--yu-rule);border-radius:18px;background:var(--yu-panel);box-shadow:var(--yu-shadow,none);min-width:0
     }
+    #youyu-purchase-impact .yu-btn-sm {min-height:32px;padding:4px 11px;font-size:12px}
+    #youyu-purchase-impact .yu-cat-bars {list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
+    #youyu-purchase-impact .yu-cat-bar-item {display:grid;gap:4px;padding:8px 10px;border:1px solid var(--yu-rule);border-radius:12px;background:var(--yu-paper);cursor:pointer;text-align:left;width:100%;color:var(--yu-ink)}
+    #youyu-purchase-impact .yu-cat-bar-item[aria-pressed="true"] {border-color:var(--yu-pine);box-shadow:0 0 0 1px var(--yu-pine)}
+    #youyu-purchase-impact .yu-cat-bar-head {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px 12px;font-size:13px}
+    #youyu-purchase-impact .yu-cat-bar-head strong {font-weight:650}
+    #youyu-purchase-impact .yu-cat-bar-sub {font-size:11px;color:var(--yu-muted)}
+    #youyu-purchase-impact .yu-cat-bar-track {height:7px;border-radius:99px;background:var(--yu-soft);overflow:hidden}
+    #youyu-purchase-impact .yu-cat-bar-fill {height:100%;border-radius:99px;background:var(--cat-color,var(--yu-base))}
+    #youyu-purchase-impact .yu-cat-bar-fill.is-warn {background:var(--yu-once)}
+    #youyu-purchase-impact .yu-cat-bar-fill.is-over {background:var(--yu-error)}
+    #youyu-purchase-impact .yu-stats-merchants {margin:10px 0 0;font-size:12px;color:var(--yu-muted);line-height:1.5}
+    #youyu-purchase-impact .yu-cat-budget-box {margin-top:12px;padding-top:10px;border-top:1px solid var(--yu-rule);font-size:12px;color:var(--yu-muted)}
+    #youyu-purchase-impact .yu-cat-budget-box summary {cursor:pointer;font-weight:600;color:var(--yu-ink)}
+    #youyu-purchase-impact .yu-cat-budget-list {list-style:none;margin:8px 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
+    #youyu-purchase-impact .yu-cat-budget-chip {display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:99px;background:var(--yu-soft);color:var(--yu-ink);font-size:12px}
+    #youyu-purchase-impact .yu-cat-budget-chip button {border:0;background:transparent;color:var(--yu-error);cursor:pointer;padding:0 2px;font-size:12px}
+    #youyu-purchase-impact .yu-cat-budget-add {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
+    #youyu-purchase-impact .yu-ledger-filters {display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:10px 0 12px;padding:10px 12px;border-radius:12px;background:var(--yu-soft)}
+    #youyu-purchase-impact .yu-filter-search input {min-width:170px;width:min(100%,220px);font-size:max(1rem,13px)}
+    #youyu-purchase-impact .yu-tx-tag-review {background:color-mix(in srgb,var(--yu-error) 16%,transparent);color:var(--yu-error);font-weight:600}
+    #youyu-purchase-impact .yu-tx-tag-accent {background:color-mix(in srgb,var(--yu-base) 14%,transparent);color:var(--yu-base)}
+    #youyu-purchase-impact .yu-tx-smart-row {display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+    #youyu-purchase-impact .yu-field-hint {font-size:12px;color:var(--yu-muted)}
     #youyu-purchase-impact .yu-ledger-mom {font-size:13px;color:var(--yu-muted)}
     #youyu-purchase-impact .yu-pending-list {list-style:none;margin:8px 0 0;padding:0;display:grid;gap:8px}
     #youyu-purchase-impact .yu-pending-item {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 12px;padding:10px 12px;border:1px solid var(--yu-rule);border-radius:12px;background:var(--yu-paper)}
@@ -2506,10 +2621,13 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
   let confirmed = 1200000, legacyNet = null, demoSplit = false, mode = "flow", lastItem = 200;
   let openingDate = todayIso().slice(0, 8) + "01";
   let incomeOverrides = {};
+  let categoryBudgets = {};
   let openingMonthRemaining = null;
   let localEntries = [];
   let localAdjustments = [];
   let activeLedgerMonth = todayIso().slice(0, 7);
+  let ledgerFilters = {category: "", kind: "", query: "", reviewOnly: false};
+  const CAT_BAR_COLORS = ["#087c65", "#368591", "#7965a8", "#b07829", "#ba532d", "#4b6cb7", "#9a5b76", "#5c7a3b"];
   let includeDailyInForecast = false;
   const money = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
   const format = cents => money.format(cents / 100);
@@ -3182,28 +3300,212 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       momNode.hidden = true;
     }
 
+    // Category statistics, sub-budget bars & top merchants (live SQLite or local/snapshot computed)
+    const activeCatBudgets = isLiveServer && liveState?.initialized
+      ? (liveState.plan.category_budgets || {})
+      : (ledgerView ? (ledgerView.plan.category_budgets || {}) : (categoryBudgets || {}));
+    const statsWrap = field("ledger-stats");
+    const expEntries = monthEntries.filter(e => e.kind === "expense");
+    const catMap = new Map();
+    const merchMap = new Map();
+    for (const e of expEntries) {
+      if (!catMap.has(e.category)) catMap.set(e.category, {category: e.category, amount_cents: 0, count: 0, subs: new Map()});
+      const g = catMap.get(e.category);
+      g.amount_cents += e.amount_cents;
+      g.count += 1;
+      if (e.subcategory) g.subs.set(e.subcategory, (g.subs.get(e.subcategory) || 0) + e.amount_cents);
+      if (e.merchant) {
+        if (!merchMap.has(e.merchant)) merchMap.set(e.merchant, {merchant: e.merchant, amount_cents: 0, count: 0});
+        const m = merchMap.get(e.merchant);
+        m.amount_cents += e.amount_cents;
+        m.count += 1;
+      }
+    }
+    for (const [bCat, bCents] of Object.entries(activeCatBudgets)) {
+      if (!catMap.has(bCat) && Number.isSafeInteger(bCents)) {
+        catMap.set(bCat, {category: bCat, amount_cents: 0, count: 0, subs: new Map()});
+      }
+    }
+    const catRows = Array.from(catMap.values()).sort((a, b) => (b.amount_cents - a.amount_cents) || a.category.localeCompare(b.category));
+    const reviewCount = monthEntries.filter(e => e.needs_review).length;
+    const activeSpendDays = new Set(expEntries.map(e => e.date)).size;
+    const avgDaily = activeSpendDays > 0 ? Math.floor(expTotal / activeSpendDays) : 0;
+    const showStats = catRows.length > 0 || !readOnlyLedger;
+    statsWrap.hidden = !showStats;
+    field("ledger-stats-meta").textContent = expEntries.length
+      ? ("消费 " + activeSpendDays + " 天 · 有消费日均 ¥" + format(avgDaily) + (reviewCount ? " · 待复核 " + reviewCount + " 笔" : ""))
+      : "记录消费后自动按分类聚合占比";
+
+    const catBarsList = field("ledger-cat-bars");
+    catBarsList.replaceChildren(...catRows.map((c, idx) => {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "yu-cat-bar-item";
+      const isSelected = ledgerFilters.category === c.category;
+      btn.setAttribute("aria-pressed", String(isSelected));
+      btn.addEventListener("click", () => {
+        ledgerFilters.category = isSelected ? "" : c.category;
+        field("filter-cat").value = ledgerFilters.category;
+        render();
+      });
+      const share = expTotal > 0 ? (c.amount_cents * 100 / expTotal) : 0;
+      const budgetCents = activeCatBudgets[c.category];
+      const hasBudget = Number.isSafeInteger(budgetCents);
+      const usage = hasBudget && budgetCents > 0 ? (c.amount_cents * 100 / budgetCents) : (hasBudget && c.amount_cents > 0 ? 100 : 0);
+      const isOver = hasBudget && c.amount_cents > budgetCents;
+      const isWarn = hasBudget && !isOver && usage >= 80;
+
+      const head = document.createElement("div");
+      head.className = "yu-cat-bar-head";
+      const left = document.createElement("strong");
+      left.textContent = c.category + "（" + c.count + " 笔）";
+      const right = document.createElement("span");
+      right.textContent = "¥" + format(c.amount_cents) + (expTotal > 0 ? " · " + share.toFixed(1) + "%" : "") +
+        (hasBudget ? (isOver ? " · 超支 ¥" + format(c.amount_cents - budgetCents) : " · 预算 ¥" + format(budgetCents) + "（已用 " + usage.toFixed(0) + "%）") : "");
+      head.append(left, right);
+
+      const track = document.createElement("div");
+      track.className = "yu-cat-bar-track";
+      const fill = document.createElement("div");
+      fill.className = "yu-cat-bar-fill" + (isOver ? " is-over" : isWarn ? " is-warn" : "");
+      fill.style.setProperty("--cat-color", CAT_BAR_COLORS[idx % CAT_BAR_COLORS.length]);
+      fill.style.width = Math.min(100, hasBudget ? usage : share).toFixed(1) + "%";
+      track.append(fill);
+      btn.append(head, track);
+
+      if (c.subs.size > 0) {
+        const subText = Array.from(c.subs.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4)
+          .map(([name, amt]) => name + " ¥" + format(amt))
+          .join(" · ");
+        const subEl = document.createElement("span");
+        subEl.className = "yu-cat-bar-sub";
+        subEl.textContent = "细分：" + subText;
+        btn.append(subEl);
+      }
+      li.append(btn);
+      return li;
+    }));
+
+    const topMerchants = Array.from(merchMap.values())
+      .sort((a, b) => (b.amount_cents - a.amount_cents) || (b.count - a.count))
+      .slice(0, 5);
+    const merchNode = field("ledger-merchants");
+    merchNode.hidden = topMerchants.length === 0;
+    if (topMerchants.length) {
+      merchNode.textContent = "本月高频/高额商户：" + topMerchants
+        .map(m => m.merchant + " ¥" + format(m.amount_cents) + "（" + m.count + " 笔）")
+        .join("、");
+    }
+
+    const catBudgetBox = field("cat-budget-box");
+    catBudgetBox.hidden = readOnlyLedger;
+    if (!readOnlyLedger) {
+      const cbList = field("cat-budget-list");
+      const cbEntries = Object.entries(activeCatBudgets).sort((a, b) => a[0].localeCompare(b[0]));
+      cbList.replaceChildren(...cbEntries.map(([catName, bCents]) => {
+        const li = document.createElement("li");
+        li.className = "yu-cat-budget-chip";
+        const span = document.createElement("span");
+        span.textContent = catName + " ¥" + format(bCents) + "/月";
+        const del = document.createElement("button");
+        del.type = "button";
+        del.setAttribute("aria-label", "移除" + catName + "子预算");
+        del.textContent = "✕";
+        del.addEventListener("click", () => handleUpdateCategoryBudget(catName, null));
+        li.append(span, del);
+        return li;
+      }));
+    }
+
+    // Update filter dropdown options and review badge
+    const filterCatSel = field("filter-cat");
+    const monthCats = Array.from(new Set(monthEntries.map(e => e.category))).sort();
+    const prevFilterCat = ledgerFilters.category;
+    const optNodes = [new Option("全部分类", "")];
+    for (const c of monthCats) optNodes.push(new Option(c, c));
+    if (prevFilterCat && !monthCats.includes(prevFilterCat)) optNodes.push(new Option(prevFilterCat, prevFilterCat));
+    filterCatSel.replaceChildren(...optNodes);
+    filterCatSel.value = prevFilterCat;
+    field("filter-kind").value = ledgerFilters.kind;
+    if (field("filter-query").value !== ledgerFilters.query) field("filter-query").value = ledgerFilters.query;
+    field("filter-review").checked = ledgerFilters.reviewOnly;
+    field("filter-review-count").textContent = String(reviewCount);
+    field("filter-review-wrap").hidden = reviewCount === 0 && !ledgerFilters.reviewOnly;
+    const hasFilter = Boolean(ledgerFilters.category || ledgerFilters.kind || ledgerFilters.query.trim() || ledgerFilters.reviewOnly);
+    field("filter-clear").hidden = !hasFilter;
+
+    const qLow = ledgerFilters.query.trim().toLowerCase().replace(/^#/, "");
+    const filteredEntries = monthEntries.filter(e => {
+      if (ledgerFilters.category && e.category !== ledgerFilters.category) return false;
+      if (ledgerFilters.kind && e.kind !== ledgerFilters.kind) return false;
+      if (ledgerFilters.reviewOnly && !e.needs_review) return false;
+      if (qLow) {
+        const hay = [
+          e.category, e.subcategory || "", e.merchant || "", e.note || "",
+          e.payment_method || "", e.raw_input || "", ...(e.tags || [])
+        ].join(" ").toLowerCase();
+        if (!hay.includes(qLow)) return false;
+      }
+      return true;
+    });
+    const filteredAdjs = hasFilter ? [] : monthAdjs;
+
     const tbody = field("ledger-rows");
     const combined = [
-      ...monthEntries.map(e => ({type: "tx", date: e.date, id: e.id, data: e})),
-      ...monthAdjs.map(a => ({type: "adj", date: a.date, id: a.id, data: a}))
+      ...filteredEntries.map(e => ({type: "tx", date: e.date, id: e.id, data: e})),
+      ...filteredAdjs.map(a => ({type: "adj", date: a.date, id: a.id, data: a}))
     ].sort((a, b) => a.date === b.date ? b.id.localeCompare(a.id) : b.date.localeCompare(a.date));
 
-    field("ledger-count").textContent = "共 " + monthEntries.length + " 笔收支" + (monthAdjs.length ? " · " + monthAdjs.length + " 笔余额核对" : "");
+    field("ledger-count").textContent = hasFilter
+      ? ("筛选显示 " + filteredEntries.length + " / " + monthEntries.length + " 笔收支")
+      : ("共 " + monthEntries.length + " 笔收支" + (monthAdjs.length ? " · " + monthAdjs.length + " 笔余额核对" : ""));
     field("ledger-empty").hidden = combined.length > 0;
+    field("ledger-empty").textContent = hasFilter
+      ? "当前筛选条件下暂无匹配流水，可点击「清除筛选」查看全部。"
+      : "该月份暂无已记流水。点击「记一笔」或在试买后点击「买了，记这一笔」开始记录。";
     field("ledger-table").hidden = combined.length === 0;
     tbody.replaceChildren(...combined.map(row => {
       const tr = document.createElement("tr");
       const th = document.createElement("th");
       th.scope = "row";
-      th.textContent = row.date;
+      th.textContent = row.date + (row.type === "tx" && row.data.occurred_time ? " " + row.data.occurred_time : "");
       const descTd = document.createElement("td");
       const amtTd = document.createElement("td");
       const actTd = document.createElement("td");
       if (row.type === "tx") {
         const tx = row.data;
         const cat = document.createElement("strong");
-        cat.textContent = tx.category;
+        cat.textContent = tx.subcategory ? (tx.category + " / " + tx.subcategory) : tx.category;
         descTd.append(cat);
+        if (tx.merchant) {
+          const mTag = document.createElement("span");
+          mTag.className = "yu-tx-tag yu-tx-tag-accent";
+          mTag.textContent = tx.merchant;
+          descTd.append(" ", mTag);
+        }
+        if (tx.payment_method) {
+          const pmTag = document.createElement("span");
+          pmTag.className = "yu-tx-tag";
+          pmTag.textContent = tx.payment_method;
+          descTd.append(" ", pmTag);
+        }
+        if (Array.isArray(tx.tags)) {
+          for (const t of tx.tags) {
+            const tTag = document.createElement("span");
+            tTag.className = "yu-tx-tag";
+            tTag.textContent = "#" + t;
+            descTd.append(" ", tTag);
+          }
+        }
+        if (tx.needs_review) {
+          const revTag = document.createElement("span");
+          revTag.className = "yu-tx-tag yu-tx-tag-review";
+          revTag.textContent = "待复核";
+          descTd.append(" ", revTag);
+        }
         if (tx.linked_plan_item) {
           const tag = document.createElement("span");
           tag.className = "yu-tx-tag";
@@ -3455,6 +3757,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
         goalDeadline: v.goalDeadline, dailyBudget: v.dailyBudget,
         annualReturn: v.annualReturn, horizon: v.horizon,
         oneOffs: v.validOneOffs, incomeOverrides: v.incomeOverrides,
+        categoryBudgets: categoryBudgets || {},
         openingMonthRemaining: v.openingMonthRemaining, openingDate,
         legacy: v.useLegacy ? v.saving : null, demo: demoSplit
       };
@@ -3469,10 +3772,17 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     } catch {return false;}
   }
 
+  let liveServerStopped = false;
+
   async function apiAction(action, params = {}) {
+    if (liveServerStopped) throw new Error("本地 Web UI 已关闭，请重新启动网页服务后再操作。");
+    const headers = {"Content-Type": "application/json"};
+    if (liveConfig && typeof liveConfig.shutdown_token === "string" && liveConfig.shutdown_token) {
+      headers["X-Youyu-Token"] = liveConfig.shutdown_token;
+    }
     const res = await fetch("/api/action", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers,
       body: JSON.stringify({action, params})
     });
     const body = await res.json();
@@ -3482,6 +3792,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
 
   async function refreshLiveState(monthOverride) {
     if (!isLiveServer) return;
+    if (liveServerStopped) throw new Error("本地 Web UI 已关闭，请重新启动网页服务后再操作。");
     const qs = new URLSearchParams();
     if (monthOverride || activeLedgerMonth) qs.set("month", monthOverride || activeLedgerMonth);
     const res = await fetch("/api/state?" + qs.toString());
@@ -3518,6 +3829,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     field("ai-date").value = openingDate;
     confirmed = liveState.balance_cents;
     incomeOverrides = p.monthly_income_overrides || {};
+    categoryBudgets = p.category_budgets || {};
     balanceInput.value = String(confirmed / 100);
     income.value = p.monthly_income_cents === null ? "" : String(p.monthly_income_cents / 100);
     target.value = p.goal_cents === null ? "" : String(p.goal_cents / 100);
@@ -3554,7 +3866,15 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     if (v.invalidReturn) throw new Error("请检查假设年化收益率（需大于 −100%）。");
     const floors = minimumSavings.read().map(row => amountInCents(row.amount.trim()));
     if (floors.some(n => n === null)) throw new Error("请补齐或移除待填写的最少储蓄档位。");
-    const openingBal = isLiveServer && liveState?.initialized ? liveState.plan.opening_balance_cents : confirmed;
+    let openingBal;
+    if (isLiveServer && liveState?.initialized) {
+      openingBal = liveState.plan.opening_balance_cents;
+    } else {
+      const typedBal = parseMoney(balanceInput, true);
+      if (typedBal === null) throw new Error("请填写有效的当前余额（最多保留两位小数）。");
+      confirmed = typedBal;
+      openingBal = typedBal;
+    }
     const validFixedIds = new Set(v.expenseRows.map(e => e.id));
     let cleanRem = v.openingMonthRemaining;
     if (cleanRem && typeof cleanRem === "object") {
@@ -3577,6 +3897,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       annual_return_percent: v.annualReturn,
       one_off_events: v.validOneOffs,
       opening_month_remaining: cleanRem,
+      category_budgets: categoryBudgets || {},
     };
   }
 
@@ -3586,6 +3907,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     legacyNet = null;
     demoSplit = false;
     incomeOverrides = {};
+    categoryBudgets = {};
     localEntries = [];
     localAdjustments = [];
     balanceInput.value = "12000";
@@ -3617,6 +3939,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       openingDate = p.opening_date;
       confirmed = ledgerView.balance_cents;
       incomeOverrides = p.monthly_income_overrides || {};
+      categoryBudgets = p.category_budgets || {};
       balanceInput.value = String(confirmed / 100);
       income.value = p.monthly_income_cents === null ? "" : String(p.monthly_income_cents / 100);
       target.value = p.goal_cents === null ? "" : String(p.goal_cents / 100);
@@ -3681,6 +4004,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       if (Number.isInteger(saved.horizon) && saved.horizon >= 1 && saved.horizon <= 120) hor = saved.horizon;
       if (Array.isArray(saved.oneOffs)) oneOffs = saved.oneOffs;
       if (saved.incomeOverrides && typeof saved.incomeOverrides === "object") savedOverrides = saved.incomeOverrides;
+      if (saved.categoryBudgets && typeof saved.categoryBudgets === "object") categoryBudgets = saved.categoryBudgets;
       if (saved.openingMonthRemaining && typeof saved.openingMonthRemaining === "object") savedRem = saved.openingMonthRemaining;
       if (isoDay(saved.openingDate)) openingDate = saved.openingDate;
     } else if (Array.isArray(previous) && previous.length === 3 &&
@@ -3759,19 +4083,35 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     input.addEventListener("input", render); input.addEventListener("change", save);
   });
 
+  let planCommitInFlight = false;
+  let planCommitPending = false;
+
   async function commitPlan() {
     const v = read();
     if (v.planError || v.invalidReturn) return;
     if (!v.useLegacy) legacyNet = null;
     planChosen = true;
     if (isLiveServer && liveState?.initialized) {
+      if (planCommitInFlight) {
+        planCommitPending = true;
+        return;
+      }
+      planCommitInFlight = true;
       try {
-        const payload = buildFullPlanPayload(liveState.plan.opening_date);
-        await apiAction("set_plan", {plan: payload, expected_revision: liveState.plan_revision});
-        await refreshLiveState();
-        field("balance-status").textContent = "计划已同步保存到本机 SQLite 账本。";
+        do {
+          planCommitPending = false;
+          const latestV = read();
+          if (latestV.planError || latestV.invalidReturn) break;
+          const payload = buildFullPlanPayload(liveState.plan.opening_date);
+          await apiAction("set_plan", {plan: payload, expected_revision: liveState.plan_revision});
+          await refreshLiveState();
+          field("balance-status").textContent = "计划已同步保存到本机 SQLite 账本。";
+        } while (planCommitPending);
       } catch (err) {
+        planCommitPending = false;
         field("balance-status").textContent = "保存计划失败：" + err.message;
+      } finally {
+        planCommitInFlight = false;
       }
       return;
     }
@@ -3847,10 +4187,19 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
   const txDialog = root.querySelector("#yu-tx-dialog");
   const txForm = field("tx-form");
   const txKind = field("tx-kind"), txDate = field("tx-date"), txAmount = field("tx-amount");
-  const txCategory = field("tx-category"), txNote = field("tx-note"), txLink = field("tx-link");
+  const txCategory = field("tx-category"), txSubcategory = field("tx-subcategory");
+  const txMerchant = field("tx-merchant"), txPayment = field("tx-payment"), txTags = field("tx-tags");
+  const txNote = field("tx-note"), txLink = field("tx-link");
+  const txAutoClassify = field("tx-auto-classify"), txLearnWrap = field("tx-learn-wrap"), txLearn = field("tx-learn"), txClassifyHint = field("tx-classify-hint");
   const txSubmit = field("tx-submit"), txFormErr = field("tx-form-error");
   let txDialogState = null;
   let txSaving = false;
+
+  function parseTagList(raw) {
+    return Array.from(new Set(
+      String(raw || "").split(/[,，;\s]+/).map(s => s.trim().replace(/^#+/, "")).filter(Boolean)
+    )).slice(0, 10);
+  }
 
   function populateLinkOptions(selectedValue) {
     const v = read();
@@ -3860,6 +4209,9 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     ];
     for (const e of v.expenseRows) opts.push({value: "fixed:" + e.id, label: "核销固定账单：" + e.name});
     for (const ev of v.validOneOffs) opts.push({value: "one_off:" + ev.id, label: "核销单次款项：" + ev.name + "（" + ev.month + "）"});
+    if (selectedValue && !opts.some(o => o.value === selectedValue)) {
+      opts.push({value: selectedValue, label: "已关联计划项（历史）：" + selectedValue});
+    }
     txLink.replaceChildren(...opts.map(o => {
       const opt = document.createElement("option");
       opt.value = o.value; opt.textContent = o.label;
@@ -3887,7 +4239,15 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     txAmount.value = editing ? String(editing.amount_cents / 100) :
       (Number.isSafeInteger(opts.amount_cents) ? String(opts.amount_cents / 100) : "");
     txCategory.value = editing ? editing.category : (opts.category || (txKind.value === "income" ? "工资" : "餐饮"));
+    txSubcategory.value = editing ? (editing.subcategory || "") : (opts.subcategory || "");
+    txMerchant.value = editing ? (editing.merchant || "") : (opts.merchant || "");
+    txPayment.value = editing ? (editing.payment_method || "") : (opts.payment_method || "");
+    txTags.value = editing ? ((editing.tags || []).join(" ")) : ((opts.tags || []).join(" "));
     txNote.value = editing ? (editing.note || "") : (opts.note || "");
+    txAutoClassify.hidden = !isLiveServer;
+    txLearnWrap.hidden = !(isLiveServer && liveState?.initialized && editing);
+    txLearn.checked = false;
+    txClassifyHint.textContent = "";
     populateLinkOptions(editing ? (editing.linked_plan_item || "") : (opts.linked_plan_item || ""));
     [txDate, txAmount, txCategory].forEach(el => syncFieldError(el, false));
     txFormErr.hidden = true; txFormErr.textContent = "";
@@ -3896,6 +4256,33 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     txDialog.showModal();
     (opts.fromPurchase ? txCategory : txAmount).focus();
   }
+
+  txAutoClassify.addEventListener("click", async () => {
+    if (!isLiveServer) return;
+    txClassifyHint.textContent = "正在自动分类…";
+    try {
+      const cents = amountInCents(txAmount.value.trim()) ?? 0;
+      const preview = await apiAction("classify_preview", {
+        item: {
+          kind: txKind.value === "income" ? "income" : "expense",
+          amount_cents: cents,
+          merchant: txMerchant.value.trim(),
+          note: txNote.value.trim(),
+          payment_method: txPayment.value.trim(),
+          tags: parseTagList(txTags.value)
+        }
+      });
+      txCategory.value = preview.category || txCategory.value;
+      txSubcategory.value = preview.subcategory || "";
+      if (preview.payment_method) txPayment.value = preview.payment_method;
+      if (Array.isArray(preview.tags) && preview.tags.length) txTags.value = preview.tags.join(" ");
+      if (preview.suggested_link && !txLink.value) txLink.value = preview.suggested_link;
+      txClassifyHint.textContent = "已归类为 " + preview.category + (preview.subcategory ? "/" + preview.subcategory : "") +
+        "（" + preview.matched_rule_label + "）";
+    } catch (err) {
+      txClassifyHint.textContent = "自动分类失败：" + err.message;
+    }
+  });
 
   txDialog.addEventListener("close", () => {txDialog.returnValue = "";});
 
@@ -3917,22 +4304,40 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       field("live").textContent = "请检查表单中标红的必填项。";
       return;
     }
+    const prev = txDialogState.editing;
     const tx = {
       id: txDialogState.id,
       date: dateVal,
       kind: txKind.value === "income" ? "income" : "expense",
       amount_cents: cents,
       category: catVal,
+      subcategory: txSubcategory.value.trim(),
+      merchant: txMerchant.value.trim(),
+      tags: parseTagList(txTags.value),
+      payment_method: txPayment.value.trim(),
+      occurred_time: prev ? (prev.occurred_time || "") : "",
       note: txNote.value.trim(),
-      linked_plan_item: txLink.value || ""
+      raw_input: prev ? (prev.raw_input || "") : "",
+      linked_plan_item: txLink.value || "",
+      category_source: prev ? (prev.category !== catVal ? "user_explicit" : (prev.category_source || "manual")) : "manual",
+      needs_review: false
     };
     txSaving = true;
     txSubmit.disabled = true;
     txFormErr.hidden = true;
     try {
       if (isLiveServer && liveState?.initialized) {
-        if (txDialogState.editing) {
-          await apiAction("correct", {replacement: tx, expected_original: txDialogState.editing});
+        if (prev) {
+          const payload = {replacement: tx, expected_original: prev};
+          if (txLearn.checked && (tx.merchant || tx.note)) {
+            payload.learn_rule = {
+              match_type: tx.merchant ? "merchant_contains" : "keyword",
+              pattern: tx.merchant || tx.note,
+              category: tx.category,
+              subcategory: tx.subcategory
+            };
+          }
+          await apiAction("correct", payload);
         } else {
           await apiAction("record", {transaction: tx});
         }
@@ -4115,6 +4520,54 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     }
   });
 
+  // Ledger filters & per-category sub-budget actions
+  field("filter-cat").addEventListener("change", () => {ledgerFilters.category = field("filter-cat").value; render();});
+  field("filter-kind").addEventListener("change", () => {ledgerFilters.kind = field("filter-kind").value; render();});
+  field("filter-query").addEventListener("input", () => {ledgerFilters.query = field("filter-query").value; render();});
+  field("filter-review").addEventListener("change", () => {ledgerFilters.reviewOnly = field("filter-review").checked; render();});
+  field("filter-clear").addEventListener("click", () => {
+    ledgerFilters = {category: "", kind: "", query: "", reviewOnly: false};
+    render();
+  });
+
+  async function handleUpdateCategoryBudget(catName, amountCentsOrNull) {
+    const statusEl = field("cat-budget-status");
+    const cat = String(catName || "").trim();
+    if (!cat) {statusEl.textContent = "请填写分类名称。"; return;}
+    try {
+      if (isLiveServer && liveState?.initialized) {
+        await apiAction("patch_plan", {
+          expected_revision: liveState.plan_revision,
+          patch: {set_category_budgets: {[cat]: amountCentsOrNull}}
+        });
+        await refreshLiveState(activeLedgerMonth);
+      } else {
+        if (amountCentsOrNull === null) delete categoryBudgets[cat];
+        else categoryBudgets[cat] = amountCentsOrNull;
+        storePlan();
+        render();
+      }
+      statusEl.textContent = amountCentsOrNull === null
+        ? ("已移除「" + cat + "」分类月度子预算。")
+        : ("已设置「" + cat + "」分类月度子预算 ¥" + format(amountCentsOrNull) + "。");
+    } catch (err) {
+      statusEl.textContent = "保存失败：" + err.message;
+    }
+  }
+
+  field("cat-budget-save").addEventListener("click", () => {
+    const catInput = field("cat-budget-cat");
+    const amtInput = field("cat-budget-amt");
+    const cents = amountInCents(amtInput.value.trim());
+    if (!catInput.value.trim() || cents === null) {
+      field("cat-budget-status").textContent = "请填写有效分类名称与非负月预算金额（元）。";
+      return;
+    }
+    handleUpdateCategoryBudget(catInput.value.trim(), cents);
+    catInput.value = "";
+    amtInput.value = "";
+  });
+
   // Live SQLite initialization & manual refresh buttons
   field("live-init-btn").addEventListener("click", async () => {
     if (!isLiveServer) return;
@@ -4148,6 +4601,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       });
       const body = await res.json();
       if (!body.ok) throw new Error(body.error || "关闭失败");
+      liveServerStopped = true;
       field("ai-scope").textContent = "本地 Web UI 已关闭以节省资源；后台 SQLite 账本与 AI 服务继续运行，随时可发命令再次启动。";
       field("balance-status").textContent = "本地 Web UI 已关闭（SQLite 账本保持运行）。";
       all("live-stop-btn").forEach(b => {b.hidden = true;});
@@ -4197,12 +4651,13 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
         plan.opening_balance_cents = confirmed - txNet - adjNet;
         bundle = {
           format: "youyu-ledger-backup",
-          schema_version: 2,
+          schema_version: 3,
           plan_revision: 1,
           plan,
           transactions: localEntries,
           balance_adjustments: localAdjustments,
-          plan_snapshots: {}
+          plan_snapshots: {},
+          category_rules: []
         };
       }
       downloadJson("youyu-backup-" + todayIso() + ".json", bundle);
@@ -4215,7 +4670,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
   function validateBackupBundle(bundle) {
     if (!bundle || typeof bundle !== "object") throw new Error("备份文件不是有效的 JSON 对象。");
     if (bundle.format !== "youyu-ledger-backup") throw new Error("备份格式不匹配（需要 youyu-ledger-backup）。");
-    if (![1, 2].includes(bundle.schema_version)) throw new Error("不支持的备份版本（schema_version）。");
+    if (![1, 2, 3].includes(bundle.schema_version)) throw new Error("不支持的备份版本（schema_version）。");
     const p = bundle.plan;
     if (!p || typeof p !== "object" || !isoDay(p.opening_date) || !validCents(p.opening_balance_cents)) {
       throw new Error("备份中的计划数据无效或缺少起算日期/余额。");
@@ -4285,6 +4740,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
         const adjNet = localAdjustments.reduce((s, a) => s + a.delta_cents, 0);
         confirmed = p.opening_balance_cents + txNet + adjNet;
         incomeOverrides = p.monthly_income_overrides || {};
+        categoryBudgets = p.category_budgets || {};
         balanceInput.value = String(confirmed / 100);
         income.value = p.monthly_income_cents === null ? "" : String(p.monthly_income_cents / 100);
         target.value = p.goal_cents === null ? "" : String(p.goal_cents / 100);
@@ -4354,6 +4810,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     openingDate = todayIso();
     field("ai-date").value = openingDate;
     incomeOverrides = {};
+    categoryBudgets = {};
     localEntries = [];
     localAdjustments = [];
     balanceInput.value = "0";

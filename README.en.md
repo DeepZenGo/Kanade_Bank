@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/Dependencies-Zero-087c65" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL">
-  <img src="https://img.shields.io/badge/MCP-17%20Tools-7c5cbf" alt="MCP 17 Tools">
+  <img src="https://img.shields.io/badge/MCP-22%20Tools-7c5cbf" alt="MCP 22 Tools">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a>
 </p>
 
@@ -39,7 +39,7 @@
 Most expense trackers only look backward, while spreadsheet models are tedious to maintain. **Youyu (有余)** unifies **confirmed cash balances, recurring bills, shared daily budgets, before-you-buy impact simulation, goal deadline back-calculation, and AI chat bookkeeping** on top of a single local SQLite database:
 
 - **See the real cost before you buy**: Enter a price and monthly frequency to compare **Don't Buy**, **Buy Once**, and **Buy Monthly** side-by-side — exact annual savings lost, projected 12-month balance, and months of goal delay.
-- **Zero-UI control from chat**: Backed by a built-in **stdio MCP server (16 tools)** and a portable **Hermes Agent Skill**, everyday messages like *"Coffee ¥18"*, *"Paid rent ¥3200"*, or *"What if I buy a ¥5999 laptop?"* return backend-computed receipts, daily remaining allowance, duplicate/bill-settlement hints, and milestone forecast tables — **zero LLM mental math**.
+- **Zero-UI smart bookkeeping & analytics from chat**: Backed by a built-in **stdio MCP server (22 tools)** and **Hermes Agent Skill v2.0**, natural-language messages like *"Luckin latte ¥15 via WeChat"*, *"Show this week's spending stats"*, or *"Classify Luckin as Entertainment from now on"* are translated into standardized 2-level categories, merchants, tags, and payment methods, auto-classified with self-learning rules (supporting zero-friction `bookkeeping_only` start), and summarized with exact integer-cent receipts and category sub-budget alerts — **zero LLM mental math**.
 - **100% local, private, and dependency-free**: Pure Python 3 standard library + a single-file HTML/CSS/JS frontend. No `pip install`, no cloud accounts, no bank credentials.
 
 ---
@@ -63,8 +63,9 @@ Most expense trackers only look backward, while spreadsheet models are tedious t
   3. **Savings Trajectory**: 1–120 month zero-return baseline curve, optional daily budget overlay, goal deadline back-calculation (rounded up to cents, zero-division safe), and independent annual return scenarios (supports negative returns; negative balances never accrue debt interest).
   4. **Fixed Costs & Plan Extensions**: Waterfall deduction chart + one-off planned events + per-month income overrides (`monthly_income_overrides`) + mid-month opening remainders (`opening_month_remaining`).
   5. **Minimum Savings Floors**: Evaluate multiple monthly savings floors against post-fixed-cost surplus.
-  6. **Ledger & Budget**: Shared daily spending budget, one-click fixed/one-off bill settlement, historical monthly plan snapshots, month-over-month deltas, and validated backup export/import.
-- **Production-Grade Data Safety**: SQLite WAL concurrency, `expected_revision` optimistic locking on plans, `expected_original` guards on edits/deletes, idempotent transaction/reconciliation retries, read-only cold start without creating empty files, pre-validated backup import, and seamless v1 → v2 schema migration.
+  6. **Ledger & Budget**: Shared daily spending budget, per-category monthly sub-budgets, interactive category breakdown bars & multi-field filters, smart auto-classify dialog, one-click fixed/one-off bill settlement, historical monthly plan snapshots, month-over-month deltas, and validated backup export/import.
+- **Smart Bookkeeping, Auto-Classification & Multi-Dimensional Analytics (Schema v3)**: Unified 12-expense / 6-income 2-level taxonomy, synonym normalization, 120+ built-in merchant/keyword rules, self-learning `category_rules`, zero-friction `bookkeeping_only` cold start, SQLite read-only analytics views, and multi-period `stats` (today/week/month/last_month/last_7d/last_30d/year/custom, fair period comparisons, top merchants, tags, payment methods, trends, large & frequent-small insights, and category budget warnings).
+- **Production-Grade Data Safety**: SQLite WAL concurrency, `expected_revision` optimistic locking on plans, `expected_original` guards on edits/deletes, idempotent transaction/reconciliation retries, read-only cold start without creating empty files, pre-validated backup import, and seamless v1/v2 → v3 schema migration.
 
 ---
 
@@ -102,12 +103,14 @@ Most expense trackers only look backward, while spreadsheet models are tedious t
 ```mermaid
 flowchart LR
     CLI["CLI<br/>youyu.py --format text|json"] --> CORE["Unified API & Schemas<br/>youyu.py :: execute()"]
-    MCP["MCP stdio Server<br/>youyu_mcp.py (17 Tools)"] --> CORE
-    HERMES["Hermes Agent<br/>skills/youyu-ledger/SKILL.md"] -.-> MCP
+    MCP["MCP stdio Server<br/>youyu_mcp.py (22 Tools)"] --> CORE
+    HERMES["Hermes Agent<br/>skills/youyu-ledger/SKILL.md v2"] -.-> MCP
     WEB["Local HTTP Server<br/>youyu_web.py (127.0.0.1)"] --> CORE
     UI["Single-File Web UI<br/>work/purchase-impact.html"] <--> WEB
 
-    CORE --> STORE["SQLite WAL Store<br/>youyu_store.py (Schema v2)"]
+    CORE --> CLS["Classifier & Rules<br/>youyu_classify.py"]
+    CORE --> STATS["Multi-Period Stats<br/>youyu_stats.py"]
+    CORE --> STORE["SQLite WAL Store<br/>youyu_store.py (Schema v3)"]
     CORE --> REPORT["Calculation & Hints Engine<br/>youyu_report.py"]
     CORE --> TEXT["Pure Text Renderers<br/>youyu_text.py"]
     STORE --> DB[("SQLite Ledger<br/>$YOUYU_DB or .youyu/ledger.sqlite3")]
@@ -178,28 +181,34 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --db "$HOME/Document
 ---
 
 <details>
-<summary><strong>All 18 Operations (16 MCP / Web Tools + describe / view)</strong></summary>
+<summary><strong>All 24 Operations (21 Ledger MCP / Web Tools + web_ui + describe / view)</strong></summary>
 
 | Operation | Mode | MCP / Web | Description |
 |---|---|---|---|
-| `status` | Read | Yes | Single-call dashboard (balance, today/month spend, daily allowance, pending bills, goal progress, alerts, `summary_text`) |
+| `smart_record` | Write | Yes | Smart bookkeeping entry (single `item` or batch `items` 1–50): auto-classifies with learned + built-in rules, supports zero-friction `auto_init`, returns category progress & receipt |
+| `classify_preview` | Read | Yes | Read-only auto-classification and pending-bill match preview without creating/writing DB |
+| `stats` | Read | Yes | Multi-dimensional analytics across today/week/month/last_month/last_7d/last_30d/year/custom with fair comparisons, subcategories, top merchants, tags, trends, insights, and sub-budgets |
+| `categories` | Read | Yes | Read canonical 12-expense / 6-income 2-level taxonomy, used categories, learned rules, and category sub-budgets |
+| `manage_rules` | Write | Yes | List, upsert, or delete custom/learned classification rules with optional `apply_to_existing: true` historical reclassification |
+| `status` | Read | Yes | Single-call dashboard (balance or bookkeeping mode, today/month spend, daily & category budgets, pending bills, goal progress, alerts, `summary_text`) |
 | `plan` | Read | Yes | Read current plan document and optimistic-lock `revision` |
 | `set_plan` | Write | Yes | Initialize (`expected_revision: 0`) or replace full plan with optional `effective_month` snapshot |
-| `patch_plan` | Write | Yes | Partial plan updates (scalar fields, upsert/remove fixed bills or one-offs, set/clear monthly income overrides) |
-| `record` | Write | Yes | Book one confirmed transaction with idempotent retries and optional `receipt_mode` |
+| `patch_plan` | Write | Yes | Partial plan updates (scalar fields, fixed bills, one-offs, monthly income overrides, `set_category_budgets`, auto-upgrade from `bookkeeping_only`) |
+| `record` | Write | Yes | Book one confirmed structured transaction (including v3 subcategory/merchant/tags/payment_method) with idempotent retries |
 | `record_batch` | Write | Yes | Atomically book 1–100 transactions in one commit with a single aggregated receipt |
-| `correct` | Write | Yes | Correct a transaction guarded by `expected_original` |
+| `correct` | Write | Yes | Correct a transaction guarded by `expected_original`, optionally saving a `learn_rule` atomically |
 | `delete` | Write | Yes | Delete a transaction guarded by `expected_original` |
 | `reconcile` | Write | Yes | Record a traceable balance adjustment (excluded from income/expense) |
 | `delete_adjustment` | Write | Yes | Undo a mistaken reconciliation guarded by `expected_original` |
-| `entries` | Read | Yes | Filter transactions by date range, kind, category, keyword, order, and limit |
+| `entries` | Read | Yes | Filter transactions by date, kind, category, subcategory, merchant, tag, payment_method, needs_review, amount range, keyword, order, and limit |
 | `adjustments` | Read | Yes | List balance reconciliation adjustments |
-| `report` | Read | Yes | Monthly cash flow, category breakdown, daily budget, pending bills, MoM deltas, and optional `summary_text` |
+| `report` | Read | Yes | Monthly cash flow, 2-level category breakdown, daily & category budgets, pending bills, MoM deltas, and optional `summary_text` |
 | `simulate` | Read | Yes | 1–120 month three-scenario comparison, goal deadline back-calculation, savings floors, and independent return scenarios |
-| `export_backup` | Read | Yes | Export full `youyu-ledger-backup` JSON bundle |
-| `import_backup` | Write | Yes | Validate and atomically restore a backup bundle (`replace: true` required to overwrite) |
+| `export_backup` | Read | Yes | Export full `youyu-ledger-backup` JSON bundle (Schema v3 including `category_rules`) |
+| `import_backup` | Write | Yes | Validate and atomically restore a v1/v2/v3 backup bundle (`replace: true` required to overwrite) |
 | `describe` | Read | CLI/API | Inspect API version, units, and JSON Schemas |
 | `view` | Read | CLI/API | Generate a standalone interactive HTML monthly snapshot report |
+| `web_ui` | Lifecycle | MCP / CLI (`web`) | Start/status/stop the optional local Web UI on demand with idle auto-shutdown |
 
 </details>
 
@@ -210,13 +219,13 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --db "$HOME/Document
 - [PROJECT_GUIDE.md](PROJECT_GUIDE.md) — Full architecture, dual-machine deployment SOP, calculation invariants & maintenance guide (ZH)
 - [AGENTS.md](AGENTS.md) — AI agent command reference & rules (ZH)
 - [youyu-savings-spec.md](youyu-savings-spec.md) — v0.9 product specification & acceptance criteria (ZH)
-- [skills/youyu-ledger/](skills/youyu-ledger/SKILL.md) — Portable Hermes Agent Skill, reply templates & installer
-- [tests/](tests/test_conversational_api.py) — 25 automated unit, spec-acceptance, MCP, HTTP, and WAL tests
+- [skills/youyu-ledger/](skills/youyu-ledger/SKILL.md) — Portable Hermes Agent Skill v2.0, taxonomy translation guide, reply templates & installer
+- [tests/](tests/test_smart_bookkeeping.py) — 46 automated unit, spec-acceptance, smart-bookkeeping, MCP, HTTP, and WAL tests
 
 ## Roadmap
 
-- [x] **P0 Complete**: 6 responsive views, SQLite WAL store, v1→v2 auto-migration, historical plan snapshots, balance reconciliation & undo, full backup/restore
-- [x] **Zero-UI AI Workflow**: 16 MCP tools, `--format text` renderers, smart duplicate & pending-bill hints, portable Hermes Skill
+- [x] **P0 Complete**: 6 responsive views, SQLite WAL store, v1/v2→v3 auto-migration, historical plan snapshots, balance reconciliation & undo, full backup/restore
+- [x] **Smart Bookkeeping & Multi-Dimensional Analytics**: 22 MCP tools, 2-level taxonomy & self-learning classifier, zero-friction `bookkeeping_only` mode, multi-period `stats` & category sub-budgets, on-demand Web UI analytics & filters, Hermes Skill v2.0
 - [ ] **P1 Planned**: Multiple savings goals & saved scenarios, phased income/expense plans, separate interest-bearing pools, CSV export
 
 ## License

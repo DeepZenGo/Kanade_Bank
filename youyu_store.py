@@ -7,13 +7,25 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
+
+from youyu_classify import (
+    CATEGORY_SOURCES,
+    RULE_MATCH_TYPES,
+    classify_transaction,
+    normalize_category,
+    normalize_payment_method,
+    normalize_tags,
+    validate_regex_pattern,
+)
 
 
 # Match the exact monetary range accepted by the browser's savings calculator.
 MAX_CENTS = (2**53 - 1) // 1000
 APPLICATION_ID = 0x59555955  # YUYU
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+PLAN_MODES = ("full", "bookkeeping_only")
 DEFAULT_BILL_COLORS = (
     "#7965a8", "#b07829", "#368591", "#428569", "#ba532d",
     "#4b6cb7", "#9a5b76", "#5c7a3b",
@@ -59,6 +71,35 @@ def _month(value, field="month"):
         raise ValueError(f"{field} must be YYYY-MM")
     _date(value + "-01")
     return value
+
+
+def _time_hhmm(value):
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("occurred_time must be a string HH:MM")
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    m = re.fullmatch(r"([0-9]{2}):([0-9]{2})", cleaned)
+    if not m:
+        raise ValueError("occurred_time must be HH:MM (24-hour)")
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError("occurred_time must be a valid 24-hour time HH:MM")
+    return cleaned
+
+
+def _validate_category_budgets(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("category_budgets must map category names to integer fen")
+    result = {}
+    for raw_cat, amount in value.items():
+        cat = _text(raw_cat, "category_budgets key")
+        result[cat] = _amount(amount, f"category_budgets[{cat}]")
+    return result
 
 
 def _annual_return_percent(value):
@@ -122,7 +163,7 @@ def _validate_opening_month_remaining(value, fixed_ids):
 
 
 def _fill_plan_defaults(plan):
-    """Ensure older v1 plan documents contain normalized v2 optional keys."""
+    """Ensure older v1/v2 plan documents contain normalized v3 optional keys."""
     result = dict(plan)
     result.setdefault("monthly_income_overrides", {})
     result.setdefault("goal_deadline_month", None)
@@ -130,6 +171,8 @@ def _fill_plan_defaults(plan):
     result.setdefault("annual_return_percent", None)
     result.setdefault("one_off_events", [])
     result.setdefault("opening_month_remaining", None)
+    result.setdefault("plan_mode", "full")
+    result.setdefault("category_budgets", {})
     return result
 
 
@@ -138,7 +181,8 @@ def validate_plan(payload):
     required = ("opening_date", "opening_balance_cents", "monthly_income_cents",
                 "fixed_expenses", "minimum_savings_cents", "goal_cents")
     optional = ("monthly_income_overrides", "goal_deadline_month", "daily_budget_cents",
-                "annual_return_percent", "one_off_events", "opening_month_remaining")
+                "annual_return_percent", "one_off_events", "opening_month_remaining",
+                "plan_mode", "category_budgets")
     _object(payload, required, optional)
     result = {
         "opening_date": _date(payload["opening_date"]),
@@ -187,15 +231,37 @@ def validate_plan(payload):
     result["opening_month_remaining"] = _validate_opening_month_remaining(
         payload.get("opening_month_remaining"), ids
     )
+    plan_mode = payload.get("plan_mode", "full")
+    if plan_mode not in PLAN_MODES:
+        raise ValueError(f"plan_mode must be one of {', '.join(PLAN_MODES)}")
+    result["plan_mode"] = plan_mode
+    result["category_budgets"] = _validate_category_budgets(payload.get("category_budgets", {}))
     return result
 
 
 def validate_transaction(payload):
     """Normalize a confirmed actual transaction; calling this does not book it."""
-    _object(payload, ("id", "date", "kind", "amount_cents", "category"), ("note", "linked_plan_item"))
+    _object(
+        payload,
+        ("id", "date", "kind", "amount_cents", "category"),
+        (
+            "note",
+            "linked_plan_item",
+            "subcategory",
+            "merchant",
+            "tags",
+            "payment_method",
+            "occurred_time",
+            "raw_input",
+            "category_source",
+            "needs_review",
+        ),
+    )
     if payload["kind"] not in ("income", "expense"):
         raise ValueError("kind must be income or expense")
     note = payload.get("note", "")
+    if note is None:
+        note = ""
     if not isinstance(note, str):
         raise ValueError("note must be a string")
     linked = payload.get("linked_plan_item", "")
@@ -203,14 +269,118 @@ def validate_transaction(payload):
         linked = ""
     if not isinstance(linked, str):
         raise ValueError("linked_plan_item must be a string")
+    subcategory = payload.get("subcategory", "")
+    if subcategory is None:
+        subcategory = ""
+    if not isinstance(subcategory, str):
+        raise ValueError("subcategory must be a string")
+    merchant = payload.get("merchant", "")
+    if merchant is None:
+        merchant = ""
+    if not isinstance(merchant, str):
+        raise ValueError("merchant must be a string")
+    raw_input = payload.get("raw_input", "")
+    if raw_input is None:
+        raw_input = ""
+    if not isinstance(raw_input, str):
+        raise ValueError("raw_input must be a string")
+    category_source = payload.get("category_source", "manual")
+    if category_source is None or category_source == "":
+        category_source = "manual"
+    if category_source not in CATEGORY_SOURCES:
+        raise ValueError(f"category_source must be one of {', '.join(CATEGORY_SOURCES)}")
+    needs_review = payload.get("needs_review", False)
+    if not isinstance(needs_review, bool):
+        raise ValueError("needs_review must be a boolean")
     return {
         "id": _text(payload["id"], "transaction id"),
         "date": _date(payload["date"]),
         "kind": payload["kind"],
         "amount_cents": _amount(payload["amount_cents"], "amount_cents"),
         "category": _text(payload["category"], "category"),
+        "subcategory": subcategory.strip(),
+        "merchant": merchant.strip(),
+        "tags": normalize_tags(payload.get("tags", [])),
+        "payment_method": normalize_payment_method(payload.get("payment_method", "")),
+        "occurred_time": _time_hhmm(payload.get("occurred_time", "")),
         "note": note,
+        "raw_input": raw_input.strip(),
         "linked_plan_item": linked.strip(),
+        "category_source": category_source,
+        "needs_review": needs_review,
+    }
+
+
+def _utc_now_iso():
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def validate_category_rule(payload):
+    """Normalize a user-defined or self-learned classification rule."""
+    _object(
+        payload,
+        ("kind", "match_type", "pattern", "category"),
+        ("id", "subcategory", "tags", "linked_plan_item", "priority", "source", "hit_count", "created_at", "updated_at"),
+    )
+    kind = payload["kind"]
+    if kind not in ("income", "expense"):
+        raise ValueError("rule kind must be income or expense")
+    match_type = payload["match_type"]
+    if match_type not in RULE_MATCH_TYPES:
+        raise ValueError(f"match_type must be one of {', '.join(RULE_MATCH_TYPES)}")
+    pattern = payload["pattern"]
+    if match_type == "regex":
+        pattern = validate_regex_pattern(pattern)
+    else:
+        pattern = _text(pattern, "rule pattern")
+        if len(pattern) > 120:
+            raise ValueError("rule pattern cannot exceed 120 characters")
+    raw_cat = _text(payload["category"], "rule category")
+    raw_sub = payload.get("subcategory", "")
+    if raw_sub is None:
+        raw_sub = ""
+    if not isinstance(raw_sub, str):
+        raise ValueError("rule subcategory must be a string")
+    norm_cat, norm_sub, _ = normalize_category(kind, raw_cat, raw_sub)
+    tags = normalize_tags(payload.get("tags", []))
+    linked = payload.get("linked_plan_item", "")
+    if linked is None:
+        linked = ""
+    if not isinstance(linked, str):
+        raise ValueError("rule linked_plan_item must be a string")
+    priority = payload.get("priority", 100)
+    if type(priority) is not int or not 1 <= priority <= 1000:
+        raise ValueError("rule priority must be an integer between 1 and 1000")
+    source = payload.get("source", "user")
+    if source not in ("user", "learned"):
+        raise ValueError("rule source must be user or learned")
+    hit_count = payload.get("hit_count", 0)
+    if type(hit_count) is not int or hit_count < 0:
+        raise ValueError("rule hit_count must be a nonnegative integer")
+    rule_id = payload.get("id")
+    if rule_id is not None:
+        rule_id = _text(rule_id, "rule id")
+    else:
+        rule_id = "rule-" + secrets.token_hex(6)
+    now = _utc_now_iso()
+    created_at = payload.get("created_at") or now
+    updated_at = payload.get("updated_at") or now
+    if not isinstance(created_at, str) or not isinstance(updated_at, str):
+        raise ValueError("rule timestamps must be strings")
+    return {
+        "id": rule_id,
+        "kind": kind,
+        "match_type": match_type,
+        "pattern": pattern,
+        "category": norm_cat,
+        "subcategory": norm_sub,
+        "tags": tags,
+        "linked_plan_item": linked.strip(),
+        "priority": priority,
+        "source": source,
+        "hit_count": hit_count,
+        "created_at": created_at,
+        "updated_at": updated_at,
     }
 
 
@@ -226,6 +396,10 @@ def validate_adjustment(payload):
         "actual_balance_cents": _amount(payload["actual_balance_cents"], "actual_balance_cents", signed=True),
         "note": note,
     }
+
+
+def validate_date(value):
+    return _date(value)
 
 
 def validate_month(value, field="month"):
@@ -258,7 +432,7 @@ def validate_bundle(bundle):
         raise ValueError("backup bundle must be a JSON object")
     if bundle.get("format") != "youyu-ledger-backup":
         raise ValueError("unrecognized backup format; expected youyu-ledger-backup")
-    if bundle.get("schema_version") not in (1, 2):
+    if bundle.get("schema_version") not in (1, 2, 3):
         raise ValueError("unsupported backup schema_version")
     plan_raw = bundle.get("plan")
     if plan_raw is None:
@@ -302,6 +476,17 @@ def validate_bundle(bundle):
         if type(rev) is not int or rev < 1:
             raise ValueError(f"invalid snapshot revision for {month}")
         snapshots[month] = {"revision": rev, "plan": validate_plan(snap["plan"])}
+    rules_raw = bundle.get("category_rules", [])
+    if not isinstance(rules_raw, list):
+        raise ValueError("backup category_rules must be an array")
+    seen_rules = set()
+    category_rules = []
+    for raw_rule in rules_raw:
+        rule = validate_category_rule(raw_rule)
+        if rule["id"] in seen_rules:
+            raise ValueError(f"duplicate category_rule id in backup: {rule['id']}")
+        seen_rules.add(rule["id"])
+        category_rules.append(rule)
     revision = bundle.get("plan_revision", 1)
     if type(revision) is not int or revision < 1:
         revision = 1
@@ -311,6 +496,7 @@ def validate_bundle(bundle):
         "transactions": transactions,
         "balance_adjustments": adjustments,
         "plan_snapshots": snapshots,
+        "category_rules": category_rules,
     }
 
 
@@ -335,6 +521,66 @@ def _migrate_v1_to_v2(db):
         "CREATE TABLE IF NOT EXISTS plan_snapshots ("
         "month TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL, document TEXT NOT NULL)"
     )
+    db.execute("PRAGMA user_version=2")
+
+
+def _create_v3_objects(db):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS category_rules ("
+        "id TEXT PRIMARY KEY NOT NULL, "
+        "kind TEXT NOT NULL CHECK(kind IN ('income','expense')), "
+        "match_type TEXT NOT NULL CHECK(match_type IN ('merchant_exact','merchant_contains','keyword','regex')), "
+        "pattern TEXT NOT NULL, "
+        "category TEXT NOT NULL, "
+        "subcategory TEXT NOT NULL DEFAULT '', "
+        "tags_json TEXT NOT NULL DEFAULT '[]', "
+        "linked_plan_item TEXT NOT NULL DEFAULT '', "
+        "priority INTEGER NOT NULL DEFAULT 100, "
+        "source TEXT NOT NULL DEFAULT 'user' CHECK(source IN ('user','learned')), "
+        "hit_count INTEGER NOT NULL DEFAULT 0, "
+        "created_at TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL)"
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS category_rules_lookup ON category_rules(kind, priority DESC, id)")
+    db.execute("CREATE INDEX IF NOT EXISTS transactions_by_kind_cat_date ON transactions(kind, category, date)")
+    db.execute("CREATE INDEX IF NOT EXISTS transactions_by_merchant ON transactions(merchant) WHERE merchant != ''")
+    db.execute("CREATE INDEX IF NOT EXISTS transactions_by_review ON transactions(needs_review, date) WHERE needs_review = 1")
+    db.execute(
+        "CREATE VIEW IF NOT EXISTS v_daily_expense_summary AS "
+        "SELECT date, kind, COUNT(*) AS entry_count, SUM(amount_cents) AS total_cents "
+        "FROM transactions GROUP BY date, kind"
+    )
+    db.execute(
+        "CREATE VIEW IF NOT EXISTS v_monthly_category_stats AS "
+        "SELECT substr(date, 1, 7) AS month, kind, category, subcategory, "
+        "COUNT(*) AS entry_count, SUM(amount_cents) AS total_cents, "
+        "CAST(AVG(amount_cents) AS INTEGER) AS avg_cents, MAX(amount_cents) AS max_cents "
+        "FROM transactions GROUP BY substr(date, 1, 7), kind, category, subcategory"
+    )
+    db.execute(
+        "CREATE VIEW IF NOT EXISTS v_merchant_stats AS "
+        "SELECT substr(date, 1, 7) AS month, kind, merchant, category, "
+        "COUNT(*) AS entry_count, SUM(amount_cents) AS total_cents "
+        "FROM transactions WHERE merchant != '' "
+        "GROUP BY substr(date, 1, 7), kind, merchant, category"
+    )
+
+
+def _migrate_v2_to_v3(db):
+    v3_cols = (
+        ("subcategory", "TEXT NOT NULL DEFAULT ''"),
+        ("merchant", "TEXT NOT NULL DEFAULT ''"),
+        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("payment_method", "TEXT NOT NULL DEFAULT ''"),
+        ("occurred_time", "TEXT NOT NULL DEFAULT ''"),
+        ("raw_input", "TEXT NOT NULL DEFAULT ''"),
+        ("category_source", "TEXT NOT NULL DEFAULT 'manual'"),
+        ("needs_review", "INTEGER NOT NULL DEFAULT 0 CHECK(needs_review IN (0, 1))"),
+    )
+    for col_name, col_def in v3_cols:
+        if not _column_exists(db, "transactions", col_name):
+            db.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_def}")
+    _create_v3_objects(db)
     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -346,6 +592,11 @@ def _schema(db, allow_create):
     if (identity, version) == (APPLICATION_ID, 1):
         if allow_create:
             _migrate_v1_to_v2(db)
+            _migrate_v2_to_v3(db)
+        return
+    if (identity, version) == (APPLICATION_ID, 2):
+        if allow_create:
+            _migrate_v2_to_v3(db)
         return
     if identity or version or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
         raise ValueError("unrecognized ledger or unsupported schema version")
@@ -357,13 +608,22 @@ def _schema(db, allow_create):
                "kind TEXT NOT NULL CHECK(kind IN ('income','expense')), "
                "amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0), "
                "category TEXT NOT NULL, note TEXT NOT NULL, "
-               "linked_plan_item TEXT NOT NULL DEFAULT '')")
+               "linked_plan_item TEXT NOT NULL DEFAULT '', "
+               "subcategory TEXT NOT NULL DEFAULT '', "
+               "merchant TEXT NOT NULL DEFAULT '', "
+               "tags_json TEXT NOT NULL DEFAULT '[]', "
+               "payment_method TEXT NOT NULL DEFAULT '', "
+               "occurred_time TEXT NOT NULL DEFAULT '', "
+               "raw_input TEXT NOT NULL DEFAULT '', "
+               "category_source TEXT NOT NULL DEFAULT 'manual', "
+               "needs_review INTEGER NOT NULL DEFAULT 0 CHECK(needs_review IN (0, 1)))")
     db.execute("CREATE INDEX transactions_by_date ON transactions(date,id)")
     db.execute("CREATE TABLE balance_adjustments (id TEXT PRIMARY KEY NOT NULL, date TEXT NOT NULL, "
                "delta_cents INTEGER NOT NULL, target_balance_cents INTEGER, note TEXT NOT NULL)")
     db.execute("CREATE INDEX balance_adjustments_by_date ON balance_adjustments(date,id)")
     db.execute("CREATE TABLE plan_snapshots (month TEXT PRIMARY KEY NOT NULL, "
                "revision INTEGER NOT NULL, document TEXT NOT NULL)")
+    _create_v3_objects(db)
     db.execute(f"PRAGMA application_id={APPLICATION_ID}")
     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -402,9 +662,77 @@ def open_db(path, write=False):
 
 
 def _row_to_tx(row):
-    item = dict(row)
-    item.setdefault("linked_plan_item", "")
-    return item
+    raw = dict(row)
+    tags_json = raw.pop("tags_json", "[]")
+    try:
+        parsed_tags = json.loads(tags_json) if isinstance(tags_json, str) else []
+        if not isinstance(parsed_tags, list):
+            parsed_tags = []
+    except ValueError:
+        parsed_tags = []
+    return {
+        "id": raw["id"],
+        "date": raw["date"],
+        "kind": raw["kind"],
+        "amount_cents": raw["amount_cents"],
+        "category": raw["category"],
+        "subcategory": raw.get("subcategory") or "",
+        "merchant": raw.get("merchant") or "",
+        "tags": parsed_tags,
+        "payment_method": raw.get("payment_method") or "",
+        "occurred_time": raw.get("occurred_time") or "",
+        "note": raw.get("note") or "",
+        "raw_input": raw.get("raw_input") or "",
+        "linked_plan_item": raw.get("linked_plan_item") or "",
+        "category_source": raw.get("category_source") or "manual",
+        "needs_review": bool(raw.get("needs_review", 0)),
+    }
+
+
+def _tx_db_params(tx):
+    return {
+        "id": tx["id"],
+        "date": tx["date"],
+        "kind": tx["kind"],
+        "amount_cents": tx["amount_cents"],
+        "category": tx["category"],
+        "subcategory": tx["subcategory"],
+        "merchant": tx["merchant"],
+        "tags_json": json.dumps(tx["tags"], ensure_ascii=False, allow_nan=False),
+        "payment_method": tx["payment_method"],
+        "occurred_time": tx["occurred_time"],
+        "note": tx["note"],
+        "raw_input": tx["raw_input"],
+        "linked_plan_item": tx["linked_plan_item"],
+        "category_source": tx["category_source"],
+        "needs_review": 1 if tx["needs_review"] else 0,
+    }
+
+
+def _row_to_rule(row):
+    raw = dict(row)
+    tags_json = raw.pop("tags_json", "[]")
+    try:
+        parsed_tags = json.loads(tags_json) if isinstance(tags_json, str) else []
+        if not isinstance(parsed_tags, list):
+            parsed_tags = []
+    except ValueError:
+        parsed_tags = []
+    return {
+        "id": raw["id"],
+        "kind": raw["kind"],
+        "match_type": raw["match_type"],
+        "pattern": raw["pattern"],
+        "category": raw["category"],
+        "subcategory": raw.get("subcategory") or "",
+        "tags": parsed_tags,
+        "linked_plan_item": raw.get("linked_plan_item") or "",
+        "priority": int(raw.get("priority", 100)),
+        "source": raw.get("source") or "user",
+        "hit_count": int(raw.get("hit_count", 0)),
+        "created_at": raw.get("created_at") or "",
+        "updated_at": raw.get("updated_at") or "",
+    }
 
 
 def get_plan(db):
@@ -438,8 +766,13 @@ def list_plan_snapshots(db):
 def _write_plan_in_tx(db, plan, expected_revision, effective_month=None):
     current = get_plan(db)
     revision = current["revision"]
-    if expected_revision <= revision and current["plan"] == plan:
-        if effective_month is not None and _table_exists(db, "plan_snapshots"):
+    if expected_revision in (revision, revision - 1) and current["plan"] == plan:
+        if effective_month is not None and expected_revision == revision and _table_exists(db, "plan_snapshots"):
+            existing_snaps = list_plan_snapshots(db)
+            if existing_snaps and effective_month < max(existing_snaps):
+                raise ValueError(
+                    f"effective_month {effective_month} precedes existing newer plan snapshot {max(existing_snaps)}"
+                )
             db.execute(
                 "INSERT OR REPLACE INTO plan_snapshots(month,revision,document) VALUES(?,?,?)",
                 (effective_month, revision, json.dumps(plan, ensure_ascii=False, allow_nan=False)),
@@ -455,17 +788,27 @@ def _write_plan_in_tx(db, plan, expected_revision, effective_month=None):
         (plan["opening_date"],),
     ).fetchone():
         raise ValueError("opening_date would exclude a recorded balance adjustment")
+    has_snapshots = _table_exists(db, "plan_snapshots")
+    existing_snaps = list_plan_snapshots(db) if has_snapshots else {}
+    latest_snap_month = max(existing_snaps) if existing_snaps else None
+    if effective_month is not None and latest_snap_month is not None and effective_month < latest_snap_month:
+        raise ValueError(
+            f"effective_month {effective_month} precedes existing newer plan snapshot {latest_snap_month}"
+        )
     encoded = json.dumps(plan, ensure_ascii=False, allow_nan=False)
     next_revision = revision + 1
     db.execute("INSERT OR REPLACE INTO plan(singleton,revision,document) VALUES(1,?,?)",
                (next_revision, encoded))
-    if _table_exists(db, "plan_snapshots"):
+    if has_snapshots:
         if effective_month is not None:
             snap_month = effective_month
         elif current["plan"] is None:
             snap_month = plan["opening_date"][:7]
         else:
-            snap_month = max(plan["opening_date"][:7], dt.date.today().isoformat()[:7])
+            candidates = [plan["opening_date"][:7], dt.date.today().isoformat()[:7]]
+            if latest_snap_month is not None:
+                candidates.append(latest_snap_month)
+            snap_month = max(candidates)
         # Preserve the prior plan snapshot for its opening month when moving into a newer effective month.
         if current["plan"] is not None:
             prior_opening_month = current["plan"]["opening_date"][:7]
@@ -504,6 +847,7 @@ _PATCH_SCALAR_KEYS = (
     "daily_budget_cents",
     "annual_return_percent",
     "opening_month_remaining",
+    "plan_mode",
 )
 _PATCH_COLLECTION_KEYS = (
     "upsert_fixed_expenses",
@@ -511,7 +855,15 @@ _PATCH_COLLECTION_KEYS = (
     "upsert_one_off_events",
     "remove_one_off_event_ids",
     "set_monthly_income_overrides",
+    "set_category_budgets",
 )
+_FULL_PLAN_PROMOTION_KEYS = frozenset({
+    "opening_balance_cents",
+    "monthly_income_cents",
+    "goal_cents",
+    "minimum_savings_cents",
+    "upsert_fixed_expenses",
+})
 
 
 def patch_plan(db, patch, expected_revision, effective_month=None):
@@ -550,9 +902,11 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
             rem_set = {_text(fid, "remove_fixed_expense_id") for fid in rem_ids}
             draft["fixed_expenses"] = [item for item in draft["fixed_expenses"] if item["id"] not in rem_set]
             if isinstance(draft.get("opening_month_remaining"), dict):
+                rem_fids = draft["opening_month_remaining"].get("fixed_expense_ids", [])
+                if not isinstance(rem_fids, list):
+                    raise ValueError("opening_month_remaining.fixed_expense_ids must be an array")
                 draft["opening_month_remaining"]["fixed_expense_ids"] = [
-                    fid for fid in draft["opening_month_remaining"].get("fixed_expense_ids", [])
-                    if fid not in rem_set
+                    fid for fid in rem_fids if fid not in rem_set
                 ]
             changed.append("fixed_expenses")
 
@@ -576,7 +930,11 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
                 else:
                     if "name" not in raw or "amount_cents" not in raw:
                         raise ValueError(f"new fixed expense {item_id} requires name and amount_cents")
-                    color = raw.get("color") or DEFAULT_BILL_COLORS[len(draft["fixed_expenses"]) % len(DEFAULT_BILL_COLORS)]
+                    color = (
+                        raw["color"]
+                        if "color" in raw
+                        else DEFAULT_BILL_COLORS[len(draft["fixed_expenses"]) % len(DEFAULT_BILL_COLORS)]
+                    )
                     by_id[item_id] = len(draft["fixed_expenses"])
                     draft["fixed_expenses"].append({
                         "id": item_id,
@@ -641,6 +999,30 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
                     draft["monthly_income_overrides"][month_key] = amount
             changed.append("monthly_income_overrides")
 
+        if "set_category_budgets" in patch:
+            budgets = patch["set_category_budgets"]
+            if not isinstance(budgets, dict):
+                raise ValueError("set_category_budgets must map category names to integer fen or null")
+            draft.setdefault("category_budgets", {})
+            for raw_cat, amount in budgets.items():
+                cat_text = _text(raw_cat, "set_category_budgets key")
+                norm_cat, _, _ = normalize_category("expense", cat_text)
+                if amount is None:
+                    draft["category_budgets"].pop(cat_text, None)
+                    draft["category_budgets"].pop(norm_cat, None)
+                else:
+                    draft["category_budgets"][norm_cat] = amount
+            changed.append("category_budgets")
+
+        if (
+            current["plan"].get("plan_mode") == "bookkeeping_only"
+            and "plan_mode" not in patch
+            and any(k in patch for k in _FULL_PLAN_PROMOTION_KEYS)
+        ):
+            draft["plan_mode"] = "full"
+            if "plan_mode" not in changed:
+                changed.append("plan_mode")
+
         validated = validate_plan(draft)
         actual_changed = [key for key in changed if current["plan"].get(key) != validated.get(key)]
         result = _write_plan_in_tx(db, validated, expected_revision, effective_month=effective_month)
@@ -651,6 +1033,170 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
         }
 
 
+def _ensure_bookkeeping_plan_in_tx(db, earliest_date):
+    """Initialize or adjust a zero-friction bookkeeping_only plan inside an active write tx."""
+    current = get_plan(db)
+    plan = current["plan"]
+    if plan is None:
+        fresh_plan = validate_plan({
+            "opening_date": earliest_date,
+            "opening_balance_cents": 0,
+            "monthly_income_cents": None,
+            "fixed_expenses": [],
+            "minimum_savings_cents": [],
+            "goal_cents": None,
+            "plan_mode": "bookkeeping_only",
+            "category_budgets": {},
+        })
+        saved = _write_plan_in_tx(db, fresh_plan, 0, effective_month=earliest_date[:7])
+        return saved["plan"], True
+    if (
+        plan.get("plan_mode") == "bookkeeping_only"
+        and plan["opening_balance_cents"] == 0
+        and earliest_date < plan["opening_date"]
+    ):
+        updated = copy.deepcopy(plan)
+        updated["opening_date"] = earliest_date
+        encoded = json.dumps(updated, ensure_ascii=False, allow_nan=False)
+        db.execute("UPDATE plan SET document=? WHERE singleton=1", (encoded,))
+        if _table_exists(db, "plan_snapshots"):
+            db.execute(
+                "INSERT OR IGNORE INTO plan_snapshots(month,revision,document) VALUES(?,?,?)",
+                (earliest_date[:7], current["revision"], encoded),
+            )
+        return updated, False
+    return plan, False
+
+
+def _upsert_category_rule_in_tx(db, payload):
+    rule = validate_category_rule(payload)
+    now = _utc_now_iso()
+    existing_row = db.execute(
+        "SELECT * FROM category_rules WHERE kind=? AND match_type=? AND lower(pattern)=lower(?)",
+        (rule["kind"], rule["match_type"], rule["pattern"]),
+    ).fetchone()
+    if existing_row is not None:
+        existing = _row_to_rule(existing_row)
+        merged = {
+            "id": existing["id"],
+            "kind": rule["kind"],
+            "match_type": rule["match_type"],
+            "pattern": rule["pattern"],
+            "category": rule["category"],
+            "subcategory": rule["subcategory"],
+            "tags_json": json.dumps(rule["tags"], ensure_ascii=False, allow_nan=False),
+            "linked_plan_item": rule["linked_plan_item"],
+            "priority": rule["priority"],
+            "source": rule["source"],
+            "hit_count": existing["hit_count"],
+            "created_at": existing["created_at"],
+            "updated_at": now,
+        }
+        db.execute(
+            "UPDATE category_rules SET pattern=:pattern,category=:category,subcategory=:subcategory,"
+            "tags_json=:tags_json,linked_plan_item=:linked_plan_item,priority=:priority,"
+            "source=:source,updated_at=:updated_at WHERE id=:id",
+            merged,
+        )
+        return _row_to_rule(merged), False
+    row_params = {
+        "id": rule["id"],
+        "kind": rule["kind"],
+        "match_type": rule["match_type"],
+        "pattern": rule["pattern"],
+        "category": rule["category"],
+        "subcategory": rule["subcategory"],
+        "tags_json": json.dumps(rule["tags"], ensure_ascii=False, allow_nan=False),
+        "linked_plan_item": rule["linked_plan_item"],
+        "priority": rule["priority"],
+        "source": rule["source"],
+        "hit_count": rule["hit_count"],
+        "created_at": rule["created_at"],
+        "updated_at": now,
+    }
+    db.execute(
+        "INSERT INTO category_rules(id,kind,match_type,pattern,category,subcategory,tags_json,"
+        "linked_plan_item,priority,source,hit_count,created_at,updated_at) "
+        "VALUES(:id,:kind,:match_type,:pattern,:category,:subcategory,:tags_json,"
+        ":linked_plan_item,:priority,:source,:hit_count,:created_at,:updated_at)",
+        row_params,
+    )
+    return _row_to_rule(row_params), True
+
+
+def list_category_rules(db, *, kind=None):
+    if not _table_exists(db, "category_rules"):
+        return []
+    if kind is not None:
+        if kind not in ("income", "expense"):
+            raise ValueError("kind must be income or expense")
+        rows = db.execute(
+            "SELECT * FROM category_rules WHERE kind=? ORDER BY priority DESC, id ASC",
+            (kind,),
+        ).fetchall()
+    else:
+        rows = db.execute("SELECT * FROM category_rules ORDER BY kind ASC, priority DESC, id ASC").fetchall()
+    return [_row_to_rule(r) for r in rows]
+
+
+def upsert_category_rule(db, payload, *, apply_to_existing=False):
+    """Create or update a classification rule atomically, optionally reclassifying matching entries."""
+    from youyu_classify import match_user_rule
+
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        saved, created = _upsert_category_rule_in_tx(db, payload)
+        reclassified_ids = []
+        if apply_to_existing:
+            rows = db.execute("SELECT * FROM transactions WHERE kind=? ORDER BY date,id", (saved["kind"],)).fetchall()
+            for row in rows:
+                tx = _row_to_tx(row)
+                combined = " ".join(p for p in (tx["note"], tx["raw_input"]) if p).strip()
+                if match_user_rule(saved, merchant=tx["merchant"], text=combined):
+                    merged_tags = normalize_tags(tx["tags"] + saved["tags"])
+                    new_link = tx["linked_plan_item"] or saved["linked_plan_item"]
+                    changed = (
+                        tx["category"] != saved["category"]
+                        or (saved["subcategory"] and tx["subcategory"] != saved["subcategory"])
+                        or merged_tags != tx["tags"]
+                        or new_link != tx["linked_plan_item"]
+                        or tx["needs_review"]
+                    )
+                    if changed:
+                        new_sub = saved["subcategory"] or tx["subcategory"]
+                        db.execute(
+                            "UPDATE transactions SET category=?,subcategory=?,tags_json=?,linked_plan_item=?,"
+                            "category_source='learned_rule',needs_review=0 WHERE id=?",
+                            (
+                                saved["category"],
+                                new_sub,
+                                json.dumps(merged_tags, ensure_ascii=False, allow_nan=False),
+                                new_link,
+                                tx["id"],
+                            ),
+                        )
+                        reclassified_ids.append(tx["id"])
+        return {
+            "rule": saved,
+            "created": created,
+            "reclassified_count": len(reclassified_ids),
+            "reclassified_ids": reclassified_ids,
+        }
+
+
+def delete_category_rule(db, rule_id):
+    cleaned_id = _text(rule_id, "rule_id")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if not _table_exists(db, "category_rules"):
+            raise ValueError(f"category rule not found: {cleaned_id}")
+        row = db.execute("SELECT * FROM category_rules WHERE id=?", (cleaned_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"category rule not found: {cleaned_id}")
+        db.execute("DELETE FROM category_rules WHERE id=?", (cleaned_id,))
+        return _row_to_rule(row)
+
+
 def _book_in_tx(db, plan, tx, previous=None):
     if tx["date"] < plan["opening_date"]:
         raise ValueError("transaction predates opening_date")
@@ -658,50 +1204,64 @@ def _book_in_tx(db, plan, tx, previous=None):
     existing = _row_to_tx(row) if row is not None else None
     if existing is not None and existing == tx:
         return tx, True
+    params = _tx_db_params(tx)
     if previous is not None:
         if existing is None or existing != previous:
             raise ValueError("transaction correction conflict; read the current record")
         db.execute(
             "UPDATE transactions SET date=:date,kind=:kind,amount_cents=:amount_cents,"
-            "category=:category,note=:note,linked_plan_item=:linked_plan_item WHERE id=:id",
-            tx,
+            "category=:category,subcategory=:subcategory,merchant=:merchant,tags_json=:tags_json,"
+            "payment_method=:payment_method,occurred_time=:occurred_time,note=:note,raw_input=:raw_input,"
+            "linked_plan_item=:linked_plan_item,category_source=:category_source,needs_review=:needs_review "
+            "WHERE id=:id",
+            params,
         )
     elif existing is None:
         db.execute(
-            "INSERT INTO transactions(id,date,kind,amount_cents,category,note,linked_plan_item) "
-            "VALUES(:id,:date,:kind,:amount_cents,:category,:note,:linked_plan_item)",
-            tx,
+            "INSERT INTO transactions(id,date,kind,amount_cents,category,subcategory,merchant,tags_json,"
+            "payment_method,occurred_time,note,raw_input,linked_plan_item,category_source,needs_review) "
+            "VALUES(:id,:date,:kind,:amount_cents,:category,:subcategory,:merchant,:tags_json,"
+            ":payment_method,:occurred_time,:note,:raw_input,:linked_plan_item,:category_source,:needs_review)",
+            params,
         )
     else:
         raise ValueError("transaction id exists with different content; use a correction")
     return tx, False
 
 
-def _book(db, tx, previous=None):
+def _book(db, tx, previous=None, *, auto_init=False):
     with db:
         db.execute("BEGIN IMMEDIATE")
         plan = get_plan(db)["plan"]
         if plan is None:
-            raise ValueError("initialize a plan before recording transactions")
+            if not auto_init:
+                raise ValueError("initialize a plan before recording transactions")
+            plan, _ = _ensure_bookkeeping_plan_in_tx(db, tx["date"])
+        elif auto_init:
+            plan, _ = _ensure_bookkeeping_plan_in_tx(db, tx["date"])
         saved, _ = _book_in_tx(db, plan, tx, previous=previous)
         return saved
 
 
-def put_transaction(db, payload):
-    return _book(db, validate_transaction(payload))
+def put_transaction(db, payload, *, auto_init=False):
+    return _book(db, validate_transaction(payload), auto_init=auto_init)
 
 
-def put_transaction_with_meta(db, payload):
+def put_transaction_with_meta(db, payload, *, auto_init=False):
     tx = validate_transaction(payload)
     with db:
         db.execute("BEGIN IMMEDIATE")
         plan = get_plan(db)["plan"]
         if plan is None:
-            raise ValueError("initialize a plan before recording transactions")
+            if not auto_init:
+                raise ValueError("initialize a plan before recording transactions")
+            plan, _ = _ensure_bookkeeping_plan_in_tx(db, tx["date"])
+        elif auto_init:
+            plan, _ = _ensure_bookkeeping_plan_in_tx(db, tx["date"])
         return _book_in_tx(db, plan, tx)
 
 
-def put_transactions_batch(db, payloads):
+def put_transactions_batch(db, payloads, *, auto_init=False):
     """Validate and book a batch of transactions atomically."""
     if not isinstance(payloads, list) or not payloads:
         raise ValueError("transactions must be a non-empty array")
@@ -714,11 +1274,16 @@ def put_transactions_batch(db, payloads):
         if prev is not None and prev != tx:
             raise ValueError(f"conflicting duplicate transaction id in batch: {tx['id']}")
         seen[tx["id"]] = tx
+    earliest_date = min(tx["date"] for tx in normalized)
     with db:
         db.execute("BEGIN IMMEDIATE")
         plan = get_plan(db)["plan"]
         if plan is None:
-            raise ValueError("initialize a plan before recording transactions")
+            if not auto_init:
+                raise ValueError("initialize a plan before recording transactions")
+            plan, _ = _ensure_bookkeeping_plan_in_tx(db, earliest_date)
+        elif auto_init:
+            plan, _ = _ensure_bookkeeping_plan_in_tx(db, earliest_date)
         results = []
         for tx in normalized:
             saved, replay = _book_in_tx(db, plan, tx)
@@ -726,12 +1291,223 @@ def put_transactions_batch(db, payloads):
         return results
 
 
-def replace_transaction(db, payload, expected_original):
+def _normalize_smart_item(raw, default_date):
+    if not isinstance(raw, dict):
+        raise ValueError("each smart_record item must be a JSON object")
+    allowed = {
+        "id", "date", "kind", "amount_cents", "purpose", "note", "merchant",
+        "category", "subcategory", "category_locked", "tags", "payment_method",
+        "occurred_time", "raw_input", "linked_plan_item", "needs_review",
+    }
+    extra = set(raw) - allowed
+    if extra:
+        raise ValueError("unknown smart_record fields: " + ", ".join(sorted(extra)))
+    if "amount_cents" not in raw:
+        raise ValueError("smart_record item requires amount_cents")
+    amount_cents = _amount(raw["amount_cents"], "amount_cents")
+    kind = raw.get("kind", "expense")
+    if kind not in ("income", "expense"):
+        raise ValueError("kind must be income or expense")
+    tx_date = _date(raw["date"]) if raw.get("date") else _date(default_date)
+    tx_id = _text(raw["id"], "transaction id") if raw.get("id") else f"smart-{tx_date.replace('-', '')}-{secrets.token_hex(4)}"
+    purpose = raw.get("purpose", "")
+    note = raw.get("note", "")
+    if purpose is None:
+        purpose = ""
+    if note is None:
+        note = ""
+    if not isinstance(purpose, str) or not isinstance(note, str):
+        raise ValueError("purpose and note must be strings")
+    purpose = purpose.strip()
+    note = note.strip()
+    if purpose and note and purpose not in note:
+        merged_note = f"{purpose}；{note}"
+    else:
+        merged_note = note or purpose
+    merchant = raw.get("merchant", "")
+    if merchant is None:
+        merchant = ""
+    if not isinstance(merchant, str):
+        raise ValueError("merchant must be a string")
+    raw_input = raw.get("raw_input", "")
+    if raw_input is None:
+        raw_input = ""
+    if not isinstance(raw_input, str):
+        raise ValueError("raw_input must be a string")
+    cat = raw.get("category", "")
+    if cat is None:
+        cat = ""
+    if not isinstance(cat, str):
+        raise ValueError("category must be a string")
+    sub = raw.get("subcategory", "")
+    if sub is None:
+        sub = ""
+    if not isinstance(sub, str):
+        raise ValueError("subcategory must be a string")
+    cat_locked = raw.get("category_locked", False)
+    if not isinstance(cat_locked, bool):
+        raise ValueError("category_locked must be a boolean")
+    needs_review = raw.get("needs_review")
+    if needs_review is not None and not isinstance(needs_review, bool):
+        raise ValueError("needs_review must be a boolean")
+    linked = raw.get("linked_plan_item", "")
+    if linked is None:
+        linked = ""
+    if not isinstance(linked, str):
+        raise ValueError("linked_plan_item must be a string")
+    return {
+        "id": tx_id,
+        "date": tx_date,
+        "kind": kind,
+        "amount_cents": amount_cents,
+        "note": merged_note,
+        "merchant": merchant.strip(),
+        "category": cat.strip(),
+        "subcategory": sub.strip(),
+        "category_locked": cat_locked,
+        "tags": normalize_tags(raw.get("tags", [])),
+        "payment_method": normalize_payment_method(raw.get("payment_method", "")),
+        "occurred_time": _time_hhmm(raw.get("occurred_time", "")),
+        "raw_input": raw_input.strip(),
+        "linked_plan_item": linked.strip(),
+        "needs_review": needs_review,
+    }
+
+
+def _pending_plan_items_for_month(plan, month_rows, month):
+    paid_fixed = {
+        r["linked_plan_item"].split(":", 1)[1]
+        for r in month_rows
+        if r["kind"] == "expense" and r["linked_plan_item"].startswith("fixed:")
+    }
+    paid_one_offs = {
+        r["linked_plan_item"].split(":", 1)[1]
+        for r in month_rows
+        if r["linked_plan_item"].startswith("one_off:")
+    }
+    pending_fixed = [item for item in plan.get("fixed_expenses", []) if item["id"] not in paid_fixed]
+    pending_one_offs = [
+        ev for ev in plan.get("one_off_events", [])
+        if ev["month"] == month and ev["id"] not in paid_one_offs
+    ]
+    return pending_fixed, pending_one_offs
+
+
+def book_smart_transactions(db, raw_items, *, default_date, auto_init=True):
+    """Classify and atomically book 1-50 standardized smart-bookkeeping items."""
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("items must be a non-empty array")
+    if len(raw_items) > 50:
+        raise ValueError("smart_record batch size cannot exceed 50 items")
+    prepared = [_normalize_smart_item(item, default_date) for item in raw_items]
+    earliest_date = min(item["date"] for item in prepared)
+
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        plan = get_plan(db)["plan"]
+        auto_initialized = False
+        if plan is None:
+            if not auto_init:
+                raise ValueError("initialize a plan before recording transactions")
+            plan, auto_initialized = _ensure_bookkeeping_plan_in_tx(db, earliest_date)
+        elif auto_init:
+            plan, _ = _ensure_bookkeeping_plan_in_tx(db, earliest_date)
+
+        user_rules = list_category_rules(db)
+        all_rows = list_transactions(db)
+        month_rows_map = {}
+        for r in all_rows:
+            month_rows_map.setdefault(r["date"][:7], []).append(r)
+
+        results = []
+        seen_in_batch = {}
+        for item in prepared:
+            tx_month = item["date"][:7]
+            pending_fixed, pending_one_offs = _pending_plan_items_for_month(
+                plan, month_rows_map.get(tx_month, []), tx_month
+            )
+            cls = classify_transaction(
+                item,
+                user_rules=user_rules,
+                pending_fixed=pending_fixed,
+                pending_one_offs=pending_one_offs,
+            )
+            tx_payload = validate_transaction({
+                "id": item["id"],
+                "date": item["date"],
+                "kind": item["kind"],
+                "amount_cents": item["amount_cents"],
+                "category": cls["category"],
+                "subcategory": cls["subcategory"],
+                "merchant": cls["merchant"],
+                "tags": cls["tags"],
+                "payment_method": cls["payment_method"],
+                "occurred_time": item["occurred_time"],
+                "note": item["note"],
+                "raw_input": item["raw_input"],
+                "linked_plan_item": cls["linked_plan_item"],
+                "category_source": cls["category_source"],
+                "needs_review": cls["needs_review"],
+            })
+            prev_in_batch = seen_in_batch.get(tx_payload["id"])
+            if prev_in_batch is not None and prev_in_batch != tx_payload:
+                raise ValueError(f"conflicting duplicate transaction id in batch: {tx_payload['id']}")
+            seen_in_batch[tx_payload["id"]] = tx_payload
+
+            saved, replay = _book_in_tx(db, plan, tx_payload)
+            if not replay:
+                month_rows_map.setdefault(tx_month, []).append(saved)
+                if cls["matched_rule_id"] is not None:
+                    db.execute(
+                        "UPDATE category_rules SET hit_count = hit_count + 1, updated_at = ? WHERE id = ?",
+                        (_utc_now_iso(), cls["matched_rule_id"]),
+                    )
+            results.append({
+                "transaction": saved,
+                "idempotent_replay": replay,
+                "classification": cls,
+            })
+        return {"items": results, "auto_initialized_plan": auto_initialized}
+
+
+def replace_transaction_with_meta(db, payload, expected_original, *, learn_rule=None):
+    """Replace one recorded entry and optionally learn a classification rule atomically."""
     tx = validate_transaction(payload)
     previous = validate_transaction(expected_original)
     if tx["id"] != previous["id"]:
         raise ValueError("a correction must preserve the transaction id")
-    return _book(db, tx, previous)
+    rule_spec = None
+    if learn_rule is not None:
+        if not isinstance(learn_rule, dict):
+            raise ValueError("learn_rule must be a JSON object")
+        rule_draft = {
+            "kind": learn_rule.get("kind", tx["kind"]),
+            "match_type": learn_rule.get("match_type", "merchant_contains" if tx["merchant"] else "keyword"),
+            "pattern": learn_rule.get("pattern") or tx["merchant"] or tx["note"],
+            "category": learn_rule.get("category", tx["category"]),
+            "subcategory": learn_rule.get("subcategory", tx["subcategory"]),
+            "tags": learn_rule.get("tags", []),
+            "linked_plan_item": learn_rule.get("linked_plan_item", ""),
+            "priority": learn_rule.get("priority", 120),
+            "source": "learned",
+        }
+        rule_spec = validate_category_rule(rule_draft)
+
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        plan = get_plan(db)["plan"]
+        if plan is None:
+            raise ValueError("initialize a plan before recording transactions")
+        saved, _ = _book_in_tx(db, plan, tx, previous=previous)
+        saved_rule = None
+        if rule_spec is not None:
+            saved_rule, _ = _upsert_category_rule_in_tx(db, rule_spec)
+        return saved, saved_rule
+
+
+def replace_transaction(db, payload, expected_original):
+    saved, _ = replace_transaction_with_meta(db, payload, expected_original)
+    return saved
 
 
 def delete_transaction(db, expected_original):
@@ -747,7 +1523,24 @@ def delete_transaction(db, expected_original):
         return existing
 
 
-def list_transactions(db, start=None, end=None, *, kind=None, category=None, keyword=None, limit=None, order="asc"):
+def list_transactions(
+    db,
+    start=None,
+    end=None,
+    *,
+    kind=None,
+    category=None,
+    subcategory=None,
+    merchant=None,
+    tag=None,
+    payment_method=None,
+    needs_review=None,
+    min_amount_cents=None,
+    max_amount_cents=None,
+    keyword=None,
+    limit=None,
+    order="asc",
+):
     """List actual transactions in an inclusive civil-date range with optional filters."""
     filters, params = [], []
     for operand, date_val in ((">=", start), ("<=", end)):
@@ -764,10 +1557,59 @@ def list_transactions(db, start=None, end=None, *, kind=None, category=None, key
     if category is not None:
         filters.append("category = ?")
         params.append(_text(category, "category"))
+
+    has_v3 = _column_exists(db, "transactions", "subcategory")
+    if subcategory is not None:
+        sub_txt = _text(subcategory, "subcategory")
+        if has_v3:
+            filters.append("subcategory = ?")
+            params.append(sub_txt)
+        else:
+            return []
+    if merchant is not None:
+        merch_txt = _text(merchant, "merchant").lower()
+        if has_v3:
+            filters.append("instr(lower(merchant), ?) > 0")
+            params.append(merch_txt)
+        else:
+            return []
+    if payment_method is not None:
+        pm_txt = normalize_payment_method(payment_method).lower()
+        if has_v3:
+            filters.append("lower(payment_method) = ?")
+            params.append(pm_txt)
+        else:
+            return []
+    if needs_review is not None:
+        if not isinstance(needs_review, bool):
+            raise ValueError("needs_review must be a boolean")
+        if has_v3:
+            filters.append("needs_review = ?")
+            params.append(1 if needs_review else 0)
+        else:
+            if needs_review:
+                return []
+    if min_amount_cents is not None:
+        filters.append("amount_cents >= ?")
+        params.append(_amount(min_amount_cents, "min_amount_cents"))
+    if max_amount_cents is not None:
+        filters.append("amount_cents <= ?")
+        params.append(_amount(max_amount_cents, "max_amount_cents"))
+    if min_amount_cents is not None and max_amount_cents is not None and min_amount_cents > max_amount_cents:
+        raise ValueError("min_amount_cents must be <= max_amount_cents")
+
     if keyword is not None:
         kw = _text(keyword, "keyword").lower()
         has_link_col = _column_exists(db, "transactions", "linked_plan_item")
-        if has_link_col:
+        if has_v3:
+            filters.append(
+                "(instr(lower(category), ?) > 0 OR instr(lower(subcategory), ?) > 0 "
+                "OR instr(lower(merchant), ?) > 0 OR instr(lower(note), ?) > 0 "
+                "OR instr(lower(tags_json), ?) > 0 OR instr(lower(raw_input), ?) > 0 "
+                "OR instr(lower(id), ?) > 0 OR instr(lower(linked_plan_item), ?) > 0)"
+            )
+            params.extend([kw] * 8)
+        elif has_link_col:
             filters.append(
                 "(instr(lower(category), ?) > 0 OR instr(lower(note), ?) > 0 "
                 "OR instr(lower(id), ?) > 0 OR instr(lower(linked_plan_item), ?) > 0)"
@@ -776,6 +1618,7 @@ def list_transactions(db, start=None, end=None, *, kind=None, category=None, key
         else:
             filters.append("(instr(lower(category), ?) > 0 OR instr(lower(note), ?) > 0 OR instr(lower(id), ?) > 0)")
             params.extend([kw, kw, kw])
+
     if order not in ("asc", "desc"):
         raise ValueError("order must be asc or desc")
     direction = "ASC" if order == "asc" else "DESC"
@@ -783,12 +1626,26 @@ def list_transactions(db, start=None, end=None, *, kind=None, category=None, key
     if filters:
         query += " WHERE " + " AND ".join(filters)
     query += f" ORDER BY date {direction}, id {direction}"
+
+    tag_filter = None
+    if tag is not None:
+        tag_filter = _text(tag, "tag").lstrip("#").strip().lower()
+        if not has_v3:
+            return []
+
     if limit is not None:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be an integer between 1 and 1000")
-        query += " LIMIT ?"
-        params.append(limit)
-    return [_row_to_tx(row) for row in db.execute(query, params)]
+        if tag_filter is None:
+            query += " LIMIT ?"
+            params.append(limit)
+
+    rows = [_row_to_tx(row) for row in db.execute(query, params)]
+    if tag_filter is not None:
+        rows = [r for r in rows if any(t.lower() == tag_filter for t in r["tags"])]
+        if limit is not None:
+            rows = rows[:limit]
+    return rows
 
 
 def list_adjustments(db, start=None, end=None):
@@ -884,6 +1741,7 @@ def export_bundle(db):
         "transactions": list_transactions(db),
         "balance_adjustments": list_adjustments(db),
         "plan_snapshots": list_plan_snapshots(db),
+        "category_rules": list_category_rules(db),
     }
 
 
@@ -894,6 +1752,7 @@ def import_bundle(db, bundle, *, replace=False):
     transactions = normalized["transactions"]
     adjustments = normalized["balance_adjustments"]
     snapshots = normalized["plan_snapshots"]
+    category_rules = normalized["category_rules"]
     revision = normalized["plan_revision"]
 
     with db:
@@ -904,15 +1763,19 @@ def import_bundle(db, bundle, *, replace=False):
         db.execute("DELETE FROM transactions")
         db.execute("DELETE FROM balance_adjustments")
         db.execute("DELETE FROM plan_snapshots")
+        if _table_exists(db, "category_rules"):
+            db.execute("DELETE FROM category_rules")
         db.execute(
             "INSERT OR REPLACE INTO plan(singleton,revision,document) VALUES(1,?,?)",
             (revision, json.dumps(plan, ensure_ascii=False, allow_nan=False)),
         )
         for tx in transactions:
             db.execute(
-                "INSERT INTO transactions(id,date,kind,amount_cents,category,note,linked_plan_item) "
-                "VALUES(:id,:date,:kind,:amount_cents,:category,:note,:linked_plan_item)",
-                tx,
+                "INSERT INTO transactions(id,date,kind,amount_cents,category,subcategory,merchant,tags_json,"
+                "payment_method,occurred_time,note,raw_input,linked_plan_item,category_source,needs_review) "
+                "VALUES(:id,:date,:kind,:amount_cents,:category,:subcategory,:merchant,:tags_json,"
+                ":payment_method,:occurred_time,:note,:raw_input,:linked_plan_item,:category_source,:needs_review)",
+                _tx_db_params(tx),
             )
         for adj in adjustments:
             db.execute(
@@ -925,9 +1788,32 @@ def import_bundle(db, bundle, *, replace=False):
                 "INSERT INTO plan_snapshots(month,revision,document) VALUES(?,?,?)",
                 (month, snap["revision"], json.dumps(snap["plan"], ensure_ascii=False, allow_nan=False)),
             )
+        for rule in category_rules:
+            db.execute(
+                "INSERT INTO category_rules(id,kind,match_type,pattern,category,subcategory,tags_json,"
+                "linked_plan_item,priority,source,hit_count,created_at,updated_at) "
+                "VALUES(:id,:kind,:match_type,:pattern,:category,:subcategory,:tags_json,"
+                ":linked_plan_item,:priority,:source,:hit_count,:created_at,:updated_at)",
+                {
+                    "id": rule["id"],
+                    "kind": rule["kind"],
+                    "match_type": rule["match_type"],
+                    "pattern": rule["pattern"],
+                    "category": rule["category"],
+                    "subcategory": rule["subcategory"],
+                    "tags_json": json.dumps(rule["tags"], ensure_ascii=False, allow_nan=False),
+                    "linked_plan_item": rule["linked_plan_item"],
+                    "priority": rule["priority"],
+                    "source": rule["source"],
+                    "hit_count": rule["hit_count"],
+                    "created_at": rule["created_at"],
+                    "updated_at": rule["updated_at"],
+                },
+            )
         return {
             "plan_revision": revision,
             "transaction_count": len(transactions),
             "adjustment_count": len(adjustments),
             "snapshot_count": len(snapshots),
+            "category_rule_count": len(category_rules),
         }

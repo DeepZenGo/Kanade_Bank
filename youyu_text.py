@@ -29,10 +29,32 @@ def _kind_label(kind):
     return "收入" if kind == "income" else "支出"
 
 
-def _tx_one_line(tx):
+def _source_badge(source, needs_review=False):
+    if needs_review:
+        return " [待复核]"
+    labels = {
+        "user_explicit": " [指定分类]",
+        "learned_rule": " [学习规则]",
+        "builtin_rule": " [自动分类]",
+        "ai_inferred": " [AI归类]",
+        "fallback": " [待复核]",
+    }
+    return labels.get(source or "", "")
+
+
+def _tx_one_line(tx, *, show_source=False):
+    cat = tx["category"]
+    if tx.get("subcategory"):
+        cat = f"{cat}/{tx['subcategory']}"
+    merchant = f" · {tx['merchant']}" if tx.get("merchant") else ""
+    tags = " " + " ".join(f"#{t}" for t in (tx.get("tags") or [])) if tx.get("tags") else ""
+    pm = f"（{tx['payment_method']}）" if tx.get("payment_method") else ""
     note = f"（{tx['note']}）" if tx.get("note") else ""
     link = f" [{tx['linked_plan_item']}]" if tx.get("linked_plan_item") else ""
-    return f"{_kind_label(tx['kind'])} {fmt_yuan(tx['amount_cents'])} · {tx['category']}{note}{link}"
+    badge = _source_badge(tx.get("category_source"), tx.get("needs_review", False)) if show_source else (
+        " [待复核]" if tx.get("needs_review") else ""
+    )
+    return f"{_kind_label(tx['kind'])} {fmt_yuan(tx['amount_cents'])} · {cat}{merchant}{tags}{pm}{note}{link}{badge}"
 
 
 def _render_status_body(status, *, mode="compact"):
@@ -73,16 +95,19 @@ def _render_status_body(status, *, mode="compact"):
     elif budget is not None and budget["daily_spent_cents"] > 0:
         lines.append(f"· 本月日常支出：{fmt_yuan(budget['daily_spent_cents'])}（未设日常预算）")
 
-    bal_line = f"· 当前余额：{fmt_yuan(bal['current_balance_cents'])}"
-    if goal is not None:
-        if goal["achieved"]:
-            bal_line += f"｜目标已达成（{fmt_yuan(goal['goal_cents'])}）"
-        else:
-            bal_line += (
-                f"｜目标：{progress_bar(goal['progress_percent'], 8)}"
-                f"（还差 {fmt_yuan(goal['remaining_cents'])}）"
-            )
-    lines.append(bal_line)
+    if bal.get("balance_tracked", True):
+        bal_line = f"· 当前余额：{fmt_yuan(bal['current_balance_cents'])}"
+        if goal is not None:
+            if goal["achieved"]:
+                bal_line += f"｜目标已达成（{fmt_yuan(goal['goal_cents'])}）"
+            else:
+                bal_line += (
+                    f"｜目标：{progress_bar(goal['progress_percent'], 8)}"
+                    f"（还差 {fmt_yuan(goal['remaining_cents'])}）"
+                )
+        lines.append(bal_line)
+    else:
+        lines.append("· 账本模式：智能记账模式（未设期初存款，随时补充存款/月薪开启余额与储蓄目标）")
 
     if bills is not None and (bills["fixed_count"] > 0 or bills["one_off_count"] > 0):
         parts = []
@@ -93,7 +118,7 @@ def _render_status_body(status, *, mode="compact"):
         lines.append("· " + "；".join(parts))
 
     if mode == "detailed":
-        if bal["projected_month_end_fixed_only_cents"] is not None:
+        if bal.get("balance_tracked", True) and bal["projected_month_end_fixed_only_cents"] is not None:
             proj = f"· 月末预计（仅扣待付固定）：{fmt_yuan(bal['projected_month_end_fixed_only_cents'])}"
             if bal["projected_month_end_with_daily_budget_cents"] is not None:
                 proj += f"｜含剩余日常预算：{fmt_yuan(bal['projected_month_end_with_daily_budget_cents'])}"
@@ -105,6 +130,16 @@ def _render_status_body(status, *, mode="compact"):
                 for c in ms["top_expense_categories"]
             )
             lines.append(f"· 本月主要支出：{cats}")
+
+        cat_budgets = status.get("category_budgets") or []
+        if cat_budgets:
+            cb_parts = []
+            for cb in cat_budgets[:5]:
+                if cb["status"] == "exceeded":
+                    cb_parts.append(f"{cb['category']} 超支 {fmt_yuan(cb['over_cents'])}")
+                else:
+                    cb_parts.append(f"{cb['category']} {fmt_yuan(cb['spent_cents'])}/{fmt_yuan(cb['budget_cents'])}({cb['usage_percent']:.0f}%)")
+            lines.append("· 分类预算：" + "；".join(cb_parts))
 
         if bills is not None and bills["fixed_items"]:
             items = "、".join(f"{it['name']}({fmt_yuan(it['amount_cents'])}, fixed:{it['id']})" for it in bills["fixed_items"])
@@ -160,19 +195,71 @@ def render_receipt(envelope, *, mode="compact"):
         tx = envelope["transaction"]
         verb = "已核对（幂等重试）" if receipt["idempotent_replay"] else "已记一笔"
         lines.append(f"{verb}：{_tx_one_line(tx)} [{tx['date']}]（ID: {tx['id']}）")
+    elif action == "smart_record":
+        items = envelope["items"]
+        if len(items) == 1:
+            it = items[0]
+            tx = it["transaction"]
+            verb = "已核对（幂等重试）" if it["idempotent_replay"] else "已智能记账"
+            t_suffix = f" {tx['occurred_time']}" if tx.get("occurred_time") else ""
+            lines.append(f"{verb}：{_tx_one_line(tx, show_source=True)} [{tx['date']}{t_suffix}]（ID: {tx['id']}）")
+        else:
+            new_items = [it for it in items if not it["idempotent_replay"]]
+            new_count = len(new_items)
+            replay_count = len(items) - new_count
+            if new_items:
+                counted_txs = [it["transaction"] for it in new_items]
+            else:
+                seen_ids = set()
+                counted_txs = []
+                for it in items:
+                    tx_id = it["transaction"]["id"]
+                    if tx_id not in seen_ids:
+                        seen_ids.add(tx_id)
+                        counted_txs.append(it["transaction"])
+            exp_total = sum(tx["amount_cents"] for tx in counted_txs if tx["kind"] == "expense")
+            inc_total = sum(tx["amount_cents"] for tx in counted_txs if tx["kind"] == "income")
+            summary_parts = []
+            if exp_total > 0:
+                summary_parts.append(f"支出 {fmt_yuan(exp_total)}")
+            if inc_total > 0:
+                summary_parts.append(f"收入 {fmt_yuan(inc_total)}")
+            suffix = f"，{replay_count} 笔幂等命中" if replay_count else ""
+            totals_label = " / ".join(summary_parts) or "¥0.00"
+            if new_count == 0 and replay_count > 0:
+                totals_label = f"本次新增 ¥0.00（幂等重放 {totals_label}）"
+            lines.append(f"已智能批量入账 {len(items)} 笔（新增 {new_count} 笔{suffix}）：{totals_label}")
+            for it in items:
+                tx = it["transaction"]
+                tag = " [已存在]" if it["idempotent_replay"] else ""
+                lines.append(f"  - [{tx['date']}] {_tx_one_line(tx, show_source=True)}（ID: {tx['id']}）{tag}")
     elif action == "record_batch":
         items = envelope["items"]
-        new_count = sum(1 for it in items if not it["idempotent_replay"])
+        new_items = [it for it in items if not it["idempotent_replay"]]
+        new_count = len(new_items)
         replay_count = len(items) - new_count
-        exp_total = sum(it["transaction"]["amount_cents"] for it in items if it["transaction"]["kind"] == "expense")
-        inc_total = sum(it["transaction"]["amount_cents"] for it in items if it["transaction"]["kind"] == "income")
+        if new_items:
+            counted_txs = [it["transaction"] for it in new_items]
+        else:
+            seen_ids = set()
+            counted_txs = []
+            for it in items:
+                tx_id = it["transaction"]["id"]
+                if tx_id not in seen_ids:
+                    seen_ids.add(tx_id)
+                    counted_txs.append(it["transaction"])
+        exp_total = sum(tx["amount_cents"] for tx in counted_txs if tx["kind"] == "expense")
+        inc_total = sum(tx["amount_cents"] for tx in counted_txs if tx["kind"] == "income")
         summary_parts = []
         if exp_total > 0:
             summary_parts.append(f"支出 {fmt_yuan(exp_total)}")
         if inc_total > 0:
             summary_parts.append(f"收入 {fmt_yuan(inc_total)}")
         suffix = f"，{replay_count} 笔幂等命中" if replay_count else ""
-        lines.append(f"已批量入账 {len(items)} 笔（新增 {new_count} 笔{suffix}）：{' / '.join(summary_parts) or '¥0.00'}")
+        totals_label = " / ".join(summary_parts) or "¥0.00"
+        if new_count == 0 and replay_count > 0:
+            totals_label = f"本次新增 ¥0.00（幂等重放 {totals_label}）"
+        lines.append(f"已批量入账 {len(items)} 笔（新增 {new_count} 笔{suffix}）：{totals_label}")
         for it in items:
             tx = it["transaction"]
             tag = " [已存在]" if it["idempotent_replay"] else ""
@@ -180,6 +267,12 @@ def render_receipt(envelope, *, mode="compact"):
     elif action == "correct":
         tx = envelope["transaction"]
         lines.append(f"已更正流水：{_tx_one_line(tx)} [{tx['date']}]（ID: {tx['id']}）")
+        learned = receipt.get("learned_rule")
+        if learned:
+            sub_s = f"/{learned['subcategory']}" if learned.get("subcategory") else ""
+            lines.append(
+                f"· 已记住分类规则：「{learned['pattern']}」({learned['match_type']}) → {learned['category']}{sub_s}（ID: {learned['id']}）"
+            )
     elif action == "delete":
         tx = envelope["deleted"]
         lines.append(f"已删除流水：{_tx_one_line(tx)} [{tx['date']}]（ID: {tx['id']}）")
@@ -204,6 +297,24 @@ def render_receipt(envelope, *, mode="compact"):
         lines.append(f"{label}（版本 v{rev}）{changed_str}")
     else:
         lines.append(f"已完成操作：{action}")
+
+    cat_sums = receipt.get("category_month_summaries") or []
+    if action == "smart_record" and cat_sums:
+        for cs in cat_sums[:3]:
+            b = cs.get("budget")
+            if b is not None:
+                if b["status"] == "exceeded":
+                    lines.append(
+                        f"· {cs['month']} {cs['category']}累计：{fmt_yuan(cs['amount_cents'])}（{cs['count']} 笔｜"
+                        f"预算 {fmt_yuan(b['budget_cents'])}，已超支 {fmt_yuan(b['over_cents'])}）"
+                    )
+                else:
+                    lines.append(
+                        f"· {cs['month']} {cs['category']}累计：{fmt_yuan(cs['amount_cents'])}（{cs['count']} 笔｜"
+                        f"预算 {fmt_yuan(b['budget_cents'])}，已用 {b['usage_percent']:.1f}%，剩 {fmt_yuan(b['remaining_cents'])}）"
+                    )
+            else:
+                lines.append(f"· {cs['month']} {cs['category']}累计：{fmt_yuan(cs['amount_cents'])}（{cs['count']} 笔）")
 
     entry_day = receipt.get("entry_day_summary")
     if entry_day is not None:
@@ -284,7 +395,27 @@ def render_report(report):
         lines.append("· 支出分类：")
         for item in actual["categories"]["expense"]:
             share = f"（{item['amount_cents'] * 100.0 / total_exp:.1f}%）" if total_exp > 0 else ""
-            lines.append(f"  - {item['category']}：{fmt_yuan(item['amount_cents'])}{share}，{len(item['transaction_ids'])} 笔")
+            subs = item.get("subcategories") or []
+            sub_txt = ""
+            if subs:
+                sub_parts = "、".join(f"{s['subcategory']} {fmt_yuan(s['amount_cents'])}" for s in subs[:4])
+                sub_txt = f" [{sub_parts}]"
+            lines.append(f"  - {item['category']}：{fmt_yuan(item['amount_cents'])}{share}，{len(item['transaction_ids'])} 笔{sub_txt}")
+
+    cat_budgets = report.get("category_budgets") or []
+    if cat_budgets:
+        lines.append("· 分类月度预算：")
+        for cb in cat_budgets:
+            if cb["status"] == "exceeded":
+                lines.append(
+                    f"  - {cb['category']}：{fmt_yuan(cb['spent_cents'])} / {fmt_yuan(cb['budget_cents'])} "
+                    f"（超支 {fmt_yuan(cb['over_cents'])}）"
+                )
+            else:
+                lines.append(
+                    f"  - {cb['category']}：{fmt_yuan(cb['spent_cents'])} / {fmt_yuan(cb['budget_cents'])} "
+                    f"（{progress_bar(cb['usage_percent'], 6)}，剩 {fmt_yuan(cb['remaining_cents'])}）"
+                )
 
     if bb is not None:
         if bb["daily_budget_cents"] is not None:
@@ -528,6 +659,11 @@ def render_plan(envelope):
         lines.append(f"· 固定开支明细：{items}")
     if plan.get("daily_budget_cents") is not None:
         lines.append(f"· 每月日常预算：{fmt_yuan(plan['daily_budget_cents'])}")
+    if plan.get("category_budgets"):
+        cbs = "、".join(f"{k}: {fmt_yuan(v)}" for k, v in sorted(plan["category_budgets"].items()))
+        lines.append(f"· 分类月度子预算：{cbs}")
+    if plan.get("plan_mode") == "bookkeeping_only":
+        lines.append("· 运行模式：智能记账模式（随时补充存款/月薪/固定开支升级为完整储蓄计划）")
     if plan.get("goal_cents") is not None:
         dl = f"（截止 {plan['goal_deadline_month']}）" if plan.get("goal_deadline_month") else ""
         lines.append(f"· 储蓄目标：{fmt_yuan(plan['goal_cents'])}{dl}")
@@ -617,3 +753,226 @@ def render_web_ui_status(info):
         f"· 后台数据库：{db_state}（{info.get('db_path', '')}）",
         "· 如需查看图表，可发指令“打开网页”或运行 `python3 youyu.py web start` 按需启动。",
     ])
+
+
+def render_stats(stats_data):
+    """Render multi-dimensional backend statistics into clean Chinese Markdown."""
+    p = stats_data["period"]
+    if not stats_data.get("initialized"):
+        return "\n".join([
+            f"【消费统计 · {p['label']}】",
+            "· 当前账本尚未记录任何流水，直接告诉 AI 一笔消费（如“瑞幸咖啡 18”）即可零门槛开始记账与统计。",
+        ])
+
+    s = stats_data["summary"]
+    lines = [f"【消费统计 · {p['label']}】"]
+
+    active_filters = [
+        f"{label}={val}"
+        for label, key in (("分类", "category"), ("二级", "subcategory"), ("商户", "merchant"), ("标签", "tag"), ("支付", "payment_method"))
+        for val in [(stats_data.get("filters") or {}).get(key)]
+        if val
+    ]
+    if active_filters:
+        lines.append("· 筛选条件：" + "｜".join(active_filters))
+
+    comp = s.get("comparison")
+    comp_exp = ""
+    if comp is not None and comp.get("expense_delta_cents") is not None:
+        pct = comp.get("expense_change_percent")
+        pct_s = f"（{pct:+.1f}%）" if pct is not None else ""
+        comp_exp = f"｜较上期 {fmt_yuan(comp['expense_delta_cents'], signed=True)}{pct_s}"
+
+    lines.append(
+        f"· 期间总览：支出 {fmt_yuan(s['expense_cents'])}（{s['expense_count']} 笔）"
+        + (f"｜收入 {fmt_yuan(s['income_cents'])}（{s['income_count']} 笔）" if s["income_cents"] > 0 else "")
+        + comp_exp
+    )
+    if s["expense_count"] > 0:
+        lines.append(
+            f"· 消费节奏：日均 {fmt_yuan(s['avg_daily_expense_cents'])}｜笔均 {fmt_yuan(s['avg_per_expense_cents'])}"
+            f"｜有消费 {s['active_spend_days']} 天 / 零消费 {s['zero_spend_days']} 天"
+        )
+    if s.get("needs_review_count", 0) > 0:
+        lines.append(f"· ℹ️ 本期有 {s['needs_review_count']} 笔待复核分类的流水。")
+
+    by_cat = stats_data.get("by_category") or []
+    if by_cat:
+        focus_title = "收入分类" if stats_data.get("kind") == "income" else "支出分类"
+        lines.append(f"· {focus_title}占比：")
+        for c in by_cat:
+            delta_s = ""
+            if c.get("delta_cents") is not None and c.get("prev_amount_cents", 0) > 0:
+                pct = c.get("change_percent")
+                pct_part = f"/{pct:+.0f}%" if pct is not None else ""
+                delta_s = f" [较上期 {fmt_yuan(c['delta_cents'], signed=True)}{pct_part}]"
+            budget_s = ""
+            if c.get("budget"):
+                b = c["budget"]
+                if b["status"] == "exceeded":
+                    budget_s = f" ⚠️超预算 {fmt_yuan(b['over_cents'])}"
+                else:
+                    budget_s = f"（预算已用 {b['usage_percent']:.0f}%）"
+            lines.append(
+                f"  - {c['category']}：{progress_bar(c['share_percent'], 8)} "
+                f"{fmt_yuan(c['amount_cents'])}（{c['count']} 笔）{delta_s}{budget_s}"
+            )
+            meaningful_subs = [sub for sub in (c.get("subcategories") or []) if sub["subcategory"] != "未细分"]
+            if meaningful_subs:
+                sub_line = "、".join(f"{sub['subcategory']} {fmt_yuan(sub['amount_cents'])}" for sub in meaningful_subs[:4])
+                lines.append(f"    细分：{sub_line}")
+
+    cat_budgets = stats_data.get("category_budgets") or []
+    if cat_budgets:
+        lines.append("· 分类月度子预算：")
+        for cb in cat_budgets:
+            if cb["status"] == "exceeded":
+                lines.append(
+                    f"  - ⚠️ {cb['category']}：{fmt_yuan(cb['spent_cents'])} / {fmt_yuan(cb['budget_cents'])}（超支 {fmt_yuan(cb['over_cents'])}）"
+                )
+            else:
+                lines.append(
+                    f"  - {cb['category']}：{progress_bar(cb['usage_percent'], 8)} "
+                    f"{fmt_yuan(cb['spent_cents'])} / {fmt_yuan(cb['budget_cents'])}（剩 {fmt_yuan(cb['remaining_cents'])}）"
+                )
+
+    merchants = stats_data.get("top_merchants") or []
+    if merchants:
+        m_parts = "、".join(
+            f"{m['merchant']} {fmt_yuan(m['amount_cents'])}({m['count']}笔)"
+            for m in merchants[:6]
+        )
+        lines.append(f"· Top 商户：{m_parts}")
+
+    tags = stats_data.get("by_tag") or []
+    if tags:
+        t_parts = "、".join(f"#{t['tag']} {fmt_yuan(t['amount_cents'])}({t['count']}笔)" for t in tags[:6])
+        lines.append(f"· 标签分布：{t_parts}")
+
+    pms = stats_data.get("by_payment_method") or []
+    if pms:
+        pm_parts = "、".join(f"{pm['payment_method']} {fmt_yuan(pm['amount_cents'])}({pm['share_percent']:.0f}%)" for pm in pms)
+        lines.append(f"· 支付方式：{pm_parts}")
+
+    trend = stats_data.get("trend") or []
+    non_empty_trend = [b for b in trend if b["expense_cents"] > 0 or b["income_cents"] > 0]
+    if non_empty_trend:
+        gran_labels = {"daily": "按日", "weekly": "按周", "monthly": "按月"}
+        gran = gran_labels.get(stats_data.get("trend_granularity", "daily"), "")
+        shown = non_empty_trend[-10:]
+        lines.append(f"· {gran}消费走势（近 {len(shown)} 个有记录节点）：")
+        for b in shown:
+            inc_s = f" / 收入 {fmt_yuan(b['income_cents'])}" if b["income_cents"] > 0 else ""
+            lines.append(f"  - {b['label']}：支出 {fmt_yuan(b['expense_cents'])}{inc_s}（{b['count']} 笔）")
+
+    insights = stats_data.get("insights") or {}
+    large = insights.get("largest_expenses") or []
+    if large:
+        lines.append("· 大额消费 Top 3：")
+        for item in large[:3]:
+            cat_s = f"{item['category']}/{item['subcategory']}" if item.get("subcategory") else item["category"]
+            desc = item.get("merchant") or item.get("note") or ""
+            desc_s = f"（{desc}）" if desc else ""
+            lines.append(f"  - [{item['date']}] {fmt_yuan(item['amount_cents'])} · {cat_s}{desc_s}（ID: {item['id']}）")
+
+    freq_small = insights.get("frequent_small_expenses") or []
+    if freq_small:
+        fs_parts = "；".join(
+            f"{f['label']} {f['count']} 笔共 {fmt_yuan(f['amount_cents'])}（均价 {fmt_yuan(f['avg_cents'])}）"
+            for f in freq_small[:3]
+        )
+        lines.append(f"· 高频小额统计：{fs_parts}")
+
+    wvw = insights.get("weekday_vs_weekend")
+    if wvw is not None:
+        lines.append(
+            f"· 工作日 vs 周末：工作日日均 {fmt_yuan(wvw['weekday_avg_cents'])}（共 {fmt_yuan(wvw['weekday_total_cents'])}）｜"
+            f"周末日均 {fmt_yuan(wvw['weekend_avg_cents'])}（共 {fmt_yuan(wvw['weekend_total_cents'])}）"
+        )
+
+    spikes = insights.get("category_spikes") or []
+    if spikes:
+        sp_parts = "；".join(
+            f"{sp['category']} {fmt_yuan(sp['delta_cents'], signed=True)}（+{sp['change_percent']:.0f}%）"
+            for sp in spikes[:3]
+        )
+        lines.append(f"· 显著增长分类：{sp_parts}")
+
+    return "\n".join(lines)
+
+
+def render_categories(cat_data):
+    """Render canonical taxonomy, user custom rules, and configured category budgets."""
+    lines = ["【有余标准分类体系与规则】"]
+    tax = cat_data["taxonomy"]
+    for kind, label in (("expense", "支出标准分类"), ("income", "收入标准分类")):
+        if kind not in tax:
+            continue
+        lines.append(f"· {label}（{len(tax[kind])} 大类）：")
+        for item in tax[kind]:
+            subs = "、".join(item["subcategories"])
+            lines.append(f"  - {item['category']}：{subs}")
+
+    budgets = cat_data.get("category_budgets") or {}
+    if budgets:
+        b_parts = "、".join(f"{k} {fmt_yuan(v)}/月" for k, v in sorted(budgets.items()))
+        lines.append(f"· 已设分类子预算：{b_parts}")
+
+    rules = cat_data.get("category_rules") or []
+    if rules:
+        lines.append(f"· 自定义/自学习规则（{len(rules)} 条）：")
+        for r in rules:
+            sub_s = f"/{r['subcategory']}" if r.get("subcategory") else ""
+            lines.append(
+                f"  - [{r['id']}] {_kind_label(r['kind'])} {r['match_type']}={r['pattern']} → "
+                f"{r['category']}{sub_s}（命中 {r['hit_count']} 次）"
+            )
+    else:
+        lines.append("· 自定义/自学习规则：暂无（纠错分类时可随时记住规则）")
+    return "\n".join(lines)
+
+
+def render_rules_result(result):
+    """Render manage_rules response into clear Chinese text."""
+    act = result["action"]
+    if act == "list":
+        rules = result.get("rules") or []
+        if not rules:
+            return "【分类规则列表】暂无自定义或自学习规则。"
+        lines = [f"【分类规则列表】（共 {len(rules)} 条）"]
+        for r in rules:
+            sub_s = f"/{r['subcategory']}" if r.get("subcategory") else ""
+            tags_s = " " + " ".join(f"#{t}" for t in (r.get("tags") or [])) if r.get("tags") else ""
+            lines.append(
+                f"  - [{r['id']}] {_kind_label(r['kind'])} {r['match_type']}「{r['pattern']}」→ "
+                f"{r['category']}{sub_s}{tags_s}（优先级 {r['priority']}，命中 {r['hit_count']} 次）"
+            )
+        return "\n".join(lines)
+    if act == "upsert":
+        r = result["rule"]
+        sub_s = f"/{r['subcategory']}" if r.get("subcategory") else ""
+        verb = "已新增分类规则" if result.get("created") else "已更新分类规则"
+        lines = [f"{verb}：「{r['pattern']}」({r['match_type']}) → {r['category']}{sub_s}（ID: {r['id']}）"]
+        if result.get("reclassified_count", 0) > 0:
+            lines.append(f"· 已同步重分类历史匹配流水 {result['reclassified_count']} 笔。")
+        return "\n".join(lines)
+    if act == "delete":
+        r = result["deleted"]
+        return f"已删除分类规则：「{r['pattern']}」({r['match_type']}) → {r['category']}（ID: {r['id']}）"
+    return f"已完成规则操作：{act}"
+
+
+def render_classify_preview(preview):
+    """Render read-only classify_preview result."""
+    sub_s = f"/{preview['subcategory']}" if preview.get("subcategory") else ""
+    tags_s = " " + " ".join(f"#{t}" for t in (preview.get("tags") or [])) if preview.get("tags") else ""
+    pm_s = f"（{preview['payment_method']}）" if preview.get("payment_method") else ""
+    lines = [
+        f"【预分类结果】{preview['category']}{sub_s}{tags_s}{pm_s}",
+        f"· 判定来源：{preview['category_source']}（{preview['matched_rule_label']}，置信度 {preview['confidence']:.2f}）",
+    ]
+    if preview.get("needs_review"):
+        lines.append("· ℹ️ 置信度偏低，入账后将标记为「待复核」。")
+    if preview.get("suggested_link"):
+        lines.append(f"· 💡 疑似匹配待付计划项「{preview['suggested_link_name']}」（{preview['suggested_link']}）。")
+    return "\n".join(lines)

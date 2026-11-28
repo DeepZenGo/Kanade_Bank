@@ -7,6 +7,7 @@ The Web UI is started lazily only upon explicit command (CLI `web start`, MCP
 command (`web stop` / `POST /api/shutdown`) or automatically after inactivity.
 """
 
+from contextlib import closing
 from datetime import date, datetime, timezone
 import hashlib
 import hmac
@@ -18,7 +19,9 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,7 +32,19 @@ from urllib.parse import parse_qs, urlparse
 import urllib.request
 import webbrowser
 
-from youyu import ROOT, execute, render_app_html, resolve_default_db
+from youyu import ROOT, _resolve_month_snapshot, execute, render_app_html, resolve_default_db
+from youyu_classify import taxonomy_summary
+from youyu_report import monthly_report
+from youyu_stats import compute_stats
+from youyu_store import (
+    get_plan,
+    list_adjustments,
+    list_category_rules,
+    list_transactions,
+    open_db,
+    validate_date,
+    validate_month,
+)
 
 
 ALLOWED_ACTIONS = frozenset({
@@ -39,6 +54,8 @@ ALLOWED_ACTIONS = frozenset({
     "patch_plan",
     "record",
     "record_batch",
+    "smart_record",
+    "classify_preview",
     "correct",
     "delete",
     "reconcile",
@@ -46,6 +63,9 @@ ALLOWED_ACTIONS = frozenset({
     "entries",
     "adjustments",
     "report",
+    "stats",
+    "categories",
+    "manage_rules",
     "simulate",
     "export_backup",
     "import_backup",
@@ -62,11 +82,14 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _DETACHED_PROCS = []
+_DETACHED_LOCK = threading.Lock()
 
 
 def _reap_detached_procs(*, wait_pid=None, timeout=1.5):
+    with _DETACHED_LOCK:
+        procs = list(_DETACHED_PROCS)
     remaining = []
-    for proc in _DETACHED_PROCS:
+    for proc in procs:
         if wait_pid is not None and proc.pid == wait_pid:
             try:
                 proc.wait(timeout=timeout)
@@ -74,7 +97,11 @@ def _reap_detached_procs(*, wait_pid=None, timeout=1.5):
                 pass
         if proc.poll() is None:
             remaining.append(proc)
-    _DETACHED_PROCS[:] = remaining
+    with _DETACHED_LOCK:
+        # Preserve any newly appended procs added concurrently while reaping.
+        tracked = {p.pid for p in procs}
+        extra = [p for p in _DETACHED_PROCS if p.pid not in tracked and p.poll() is None]
+        _DETACHED_PROCS[:] = remaining + extra
 
 
 def _utc_now_iso():
@@ -123,11 +150,17 @@ def _database_ready(db_path):
     return _resolve_db_path(db_path).is_file()
 
 
-def _is_local_origin(origin):
+def _is_local_origin(origin, *, expected_port=None):
     if not origin:
         return True
     parsed = urlparse(origin)
-    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in LOCAL_HOSTS
+    if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in LOCAL_HOSTS:
+        return False
+    if expected_port is not None:
+        origin_port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        if origin_port != expected_port:
+            return False
+    return True
 
 
 def _is_local_host_header(host):
@@ -137,15 +170,60 @@ def _is_local_host_header(host):
     return (parsed.hostname or "").lower() in LOCAL_HOSTS
 
 
+def _is_owned_dir_safe(path):
+    if not hasattr(os, "getuid"):
+        return path.is_dir()
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+
+
+def _is_owned_file_safe(path):
+    if not hasattr(os, "getuid"):
+        return path.is_file()
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+
+
+def _private_runtime_dir(resolved_db):
+    if hasattr(os, "getuid"):
+        uid = os.getuid()
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if xdg:
+            xdg_path = Path(xdg)
+            if _is_owned_dir_safe(xdg_path):
+                return xdg_path / "youyu-web"
+        candidate = Path(tempfile.gettempdir()) / f"youyu-web-uid-{uid}"
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            return candidate
+        except OSError:
+            return resolved_db.parent / ".youyu-runtime"
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == uid:
+            return candidate
+        return resolved_db.parent / ".youyu-runtime"
+    return Path(tempfile.gettempdir()) / "youyu-web"
+
+
 def state_file_path(db_path=None):
     resolved = _resolve_db_path(db_path)
     digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"youyu-web-{digest}.json"
+    return _private_runtime_dir(resolved) / f"youyu-web-{digest}.json"
 
 
 def _write_state_file(path, record):
     payload = json.dumps(record, ensure_ascii=False, allow_nan=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if hasattr(os, "getuid"):
+        if not _is_owned_dir_safe(path.parent):
+            raise PermissionError(f"refusing to write state file in untrusted directory: {path.parent}")
+        os.chmod(path.parent, 0o700)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
         temp = Path(f.name)
         try:
@@ -161,6 +239,9 @@ def _write_state_file(path, record):
 
 def _read_state_file(path):
     try:
+        if hasattr(os, "getuid"):
+            if not _is_owned_dir_safe(path.parent) or not _is_owned_file_safe(path):
+                return None
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
@@ -168,6 +249,8 @@ def _read_state_file(path):
 
 
 def _remove_state_file(path, *, expected_token=None):
+    if hasattr(os, "getuid") and path.exists() and not _is_owned_file_safe(path):
+        return
     if expected_token is not None:
         current = _read_state_file(path)
         if isinstance(current, dict) and current.get("shutdown_token") != expected_token:
@@ -219,6 +302,10 @@ def _open_browser_safely(url):
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+
+class ReusableThreadingHTTPServerV6(ReusableThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 class WebRuntime:
@@ -347,22 +434,66 @@ class WebRuntime:
 
 
 def load_live_state(db_path, month=None, as_of=None):
-    cutoff = as_of or date.today().isoformat()
-    target_month = month or cutoff[:7]
+    cutoff = validate_date(as_of) if as_of is not None else date.today().isoformat()
+    validated_month = validate_month(month) if month is not None else None
+    target_month = validated_month or cutoff[:7]
     dest = _resolve_db_path(db_path)
+    base_taxonomy = taxonomy_summary()
     if not dest.is_file():
-        return {"initialized": False, "as_of": cutoff, "month": target_month, "db_path": str(dest)}
-    envelope = execute("plan", {}, dest)
-    if envelope["plan"] is None:
-        return {"initialized": False, "as_of": cutoff, "month": target_month, "db_path": str(dest)}
-    plan = envelope["plan"]
-    if cutoff < plan["opening_date"]:
-        cutoff = plan["opening_date"]
-        target_month = month or cutoff[:7]
-    report = execute("report", {"month": target_month, "as_of": cutoff}, dest)
-    basis_report = execute("report", {"month": cutoff[:7], "as_of": cutoff}, dest)
-    entries = execute("entries", {"end": cutoff}, dest)
-    adjustments = execute("adjustments", {"end": cutoff}, dest)
+        return {
+            "initialized": False,
+            "as_of": cutoff,
+            "month": target_month,
+            "db_path": str(dest),
+            "taxonomy": base_taxonomy,
+        }
+    with closing(open_db(dest, write=False)) as db:
+        db.execute("BEGIN")
+        envelope = get_plan(db)
+        if envelope["plan"] is None:
+            return {
+                "initialized": False,
+                "as_of": cutoff,
+                "month": target_month,
+                "db_path": str(dest),
+                "taxonomy": base_taxonomy,
+            }
+        plan = envelope["plan"]
+        if cutoff < plan["opening_date"]:
+            cutoff = plan["opening_date"]
+            target_month = validated_month or cutoff[:7]
+        entries = list_transactions(db, end=cutoff)
+        adjustments = list_adjustments(db, end=cutoff)
+        rules = list_category_rules(db)
+        snap = _resolve_month_snapshot(db, target_month)
+        report = monthly_report(plan, entries, target_month, cutoff, adjustments=adjustments, month_plan_snapshot=snap)
+        report["plan_revision"] = envelope["revision"]
+        if target_month == cutoff[:7]:
+            basis_report = report
+            stats_period = "month"
+            stats_start = stats_end = None
+        else:
+            cutoff_snap = _resolve_month_snapshot(db, cutoff[:7])
+            basis_report = monthly_report(
+                plan, entries, cutoff[:7], cutoff, adjustments=adjustments, month_plan_snapshot=cutoff_snap
+            )
+            stats_period = "custom"
+            cov = report["coverage"]
+            if cov["first_day"] and cov["last_day"]:
+                stats_start, stats_end = cov["first_day"], cov["last_day"]
+            else:
+                stats_start = stats_end = None
+                stats_period = "month"
+        month_stats = compute_stats(
+            plan,
+            entries,
+            period=stats_period,
+            as_of=cutoff,
+            start=stats_start,
+            end=stats_end,
+            kind="expense",
+            month_plan_snapshot=snap,
+        )
     return {
         "initialized": True,
         "db_path": str(dest),
@@ -372,6 +503,9 @@ def load_live_state(db_path, month=None, as_of=None):
         "plan": plan,
         "balance_cents": basis_report["actual"]["closing_balance_cents"],
         "actual_report": report,
+        "month_stats": month_stats,
+        "taxonomy": base_taxonomy,
+        "category_rules": rules,
         "entries": entries,
         "adjustments": adjustments,
     }
@@ -387,7 +521,8 @@ def handle_http_request(db_path, method, path, headers=None, body=b"", *, runtim
     hdrs = {k.lower(): v for k, v in (headers or {}).items()}
     if not _is_local_host_header(hdrs.get("host", "")):
         return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden host"})
-    if not _is_local_origin(hdrs.get("origin", "")):
+    expected_port = runtime.port if runtime is not None else None
+    if not _is_local_origin(hdrs.get("origin", ""), expected_port=expected_port):
         return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden origin"})
 
     parsed = urlparse(path)
@@ -441,8 +576,16 @@ def handle_http_request(db_path, method, path, headers=None, body=b"", *, runtim
 
         if parsed.path != "/api/action":
             return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+        ctype = hdrs.get("content-type", "")
+        media_type = ctype.split(";", 1)[0].strip().lower() if ctype else ""
         if runtime is not None:
+            if not runtime.verify_shutdown_token(hdrs.get("x-youyu-token", "")):
+                return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "missing or invalid session token"})
+            if media_type != "application/json":
+                return _json_response(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Content-Type must be application/json"})
             runtime.touch()
+        elif media_type and media_type != "application/json":
+            return _json_response(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Content-Type must be application/json"})
         if not body or len(body) > MAX_BODY_BYTES:
             return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid request body size"})
         try:
@@ -471,18 +614,23 @@ def make_handler(db_path, *, runtime=None):
 
         def _dispatch(self, method):
             body = b""
-            if method == "POST":
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                except ValueError:
-                    length = -1
-                if length <= 0 or length > MAX_BODY_BYTES:
-                    status, ctype, raw = _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid content-length"})
+            try:
+                if method == "POST":
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                    except ValueError:
+                        length = -1
+                    if length <= 0 or length > MAX_BODY_BYTES:
+                        status, ctype, raw = _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid content-length"})
+                    else:
+                        body = self.rfile.read(length)
+                        status, ctype, raw = handle_http_request(db_path, method, self.path, self.headers, body, runtime=runtime)
                 else:
-                    body = self.rfile.read(length)
                     status, ctype, raw = handle_http_request(db_path, method, self.path, self.headers, body, runtime=runtime)
-            else:
-                status, ctype, raw = handle_http_request(db_path, method, self.path, self.headers, body, runtime=runtime)
+            except Exception:
+                status, ctype, raw = _json_response(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "internal server error"}
+                )
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
@@ -504,10 +652,22 @@ def create_server(db_path=None, host=DEFAULT_WEB_HOST, port=DEFAULT_WEB_PORT, *,
     resolved = _resolve_db_path(db_path)
     checked_host = _validate_local_host(host)
     checked_port = _validate_port(port)
-    server = ReusableThreadingHTTPServer((checked_host, checked_port), make_handler(resolved, runtime=runtime))
+    server_cls = ReusableThreadingHTTPServerV6 if ":" in checked_host else ReusableThreadingHTTPServer
+    server = server_cls((checked_host, checked_port), make_handler(resolved, runtime=runtime))
     if runtime is not None:
         runtime.attach_server(server)
     return server
+
+
+def _detach_stderr_to_devnull():
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, 2)
+        finally:
+            os.close(devnull_fd)
+    except OSError:
+        pass
 
 
 def serve_http(
@@ -531,6 +691,17 @@ def serve_http(
     _write_state_file(sfile, runtime.state_record())
     runtime.start_idle_watchdog()
 
+    if quiet:
+        _detach_stderr_to_devnull()
+
+    prev_sigterm = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(signum, frame):
+            runtime.request_shutdown(reason="sigterm", async_call=True)
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
     if open_browser:
         _open_browser_safely(runtime.url)
 
@@ -543,6 +714,8 @@ def serve_http(
     except KeyboardInterrupt:
         runtime.request_shutdown(reason="interrupt", async_call=False)
     finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         runtime._stop_event.set()
         server.server_close()
         _remove_state_file(sfile, expected_token=runtime.shutdown_token)
@@ -706,7 +879,8 @@ def start_background_web_ui(
         while time.monotonic() < deadline:
             status = get_web_ui_status(resolved, web_ui_mode=mode)
             if status["running"] and status.get("pid") == proc.pid:
-                _DETACHED_PROCS.append(proc)
+                with _DETACHED_LOCK:
+                    _DETACHED_PROCS.append(proc)
                 opened = _open_browser_safely(status["url"]) if open_browser else False
                 return {**status, "already_running": False, "opened_browser": opened}
             if proc.poll() is not None:
@@ -787,18 +961,20 @@ class OnDemandWebServer:
             self.default_idle_timeout if idle_timeout_seconds is None else idle_timeout_seconds
         )
 
+        existing_info = None
         with self._lock:
             if self._is_in_process_running_locked():
-                info = {
+                self._runtime.touch()
+                existing_info = {
                     **self._runtime.health_snapshot(),
                     "web_ui_mode": mode,
                     "managed_by": "in-process",
                     "database_ready": _database_ready(self.db_path),
                     "already_running": True,
                 }
-                opened = _open_browser_safely(info["url"]) if open_browser else False
-                info["opened_browser"] = opened
-                return info
+        if existing_info is not None:
+            existing_info["opened_browser"] = _open_browser_safely(existing_info["url"]) if open_browser else False
+            return existing_info
 
         external = get_web_ui_status(self.db_path, web_ui_mode=mode)
         if external["running"]:
@@ -807,47 +983,49 @@ class OnDemandWebServer:
 
         with self._lock:
             if self._is_in_process_running_locked():
-                info = {
+                self._runtime.touch()
+                existing_info = {
                     **self._runtime.health_snapshot(),
                     "web_ui_mode": mode,
                     "managed_by": "in-process",
                     "database_ready": _database_ready(self.db_path),
                     "already_running": True,
                 }
-                info["opened_browser"] = _open_browser_safely(info["url"]) if open_browser else False
-                return info
+            else:
+                runtime = WebRuntime(
+                    self.db_path,
+                    checked_host,
+                    checked_port,
+                    idle_timeout_seconds=timeout,
+                    mode=runtime_mode,
+                )
+                server = create_server(self.db_path, host=checked_host, port=checked_port, runtime=runtime)
+                sfile = state_file_path(self.db_path)
+                _write_state_file(sfile, runtime.state_record())
+                runtime.start_idle_watchdog()
 
-            runtime = WebRuntime(
-                self.db_path,
-                checked_host,
-                checked_port,
-                idle_timeout_seconds=timeout,
-                mode=runtime_mode,
-            )
-            server = create_server(self.db_path, host=checked_host, port=checked_port, runtime=runtime)
-            sfile = state_file_path(self.db_path)
-            _write_state_file(sfile, runtime.state_record())
-            runtime.start_idle_watchdog()
+                def _serve():
+                    try:
+                        server.serve_forever(poll_interval=0.1)
+                    finally:
+                        runtime._stop_event.set()
+                        server.server_close()
+                        _remove_state_file(sfile, expected_token=runtime.shutdown_token)
+                        with self._lock:
+                            if self._runtime is runtime:
+                                self._server = None
+                                self._runtime = None
+                                self._thread = None
 
-            def _serve():
-                try:
-                    server.serve_forever(poll_interval=0.1)
-                finally:
-                    runtime._stop_event.set()
-                    server.server_close()
-                    _remove_state_file(sfile, expected_token=runtime.shutdown_token)
-                    with self._lock:
-                        if self._runtime is runtime:
-                            self._server = None
-                            self._runtime = None
-                            self._thread = None
-
-            thread = threading.Thread(target=_serve, name="youyu-on-demand-web", daemon=True)
-            self._server = server
-            self._runtime = runtime
-            self._thread = thread
-            thread.start()
-            snapshot = runtime.health_snapshot()
+                thread = threading.Thread(target=_serve, name="youyu-on-demand-web", daemon=True)
+                self._server = server
+                self._runtime = runtime
+                self._thread = thread
+                thread.start()
+                snapshot = runtime.health_snapshot()
+        if existing_info is not None:
+            existing_info["opened_browser"] = _open_browser_safely(existing_info["url"]) if open_browser else False
+            return existing_info
 
         opened = _open_browser_safely(snapshot["url"]) if open_browser else False
         return {

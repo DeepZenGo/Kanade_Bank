@@ -1,7 +1,7 @@
 # 有余（Kanade_Bank）· 项目架构、移植与维护手册
 
 > 适用对象：在本机（开发机）持续开发升级、推送至 GitHub，并在另一台电脑（运行机/部署机）稳定运行日常记账、接入 Hermes Agent 与无损拉取升级的开发者或 AI 助手。
-> 最后同步时间：2026-11-28（对应 SQLite Schema v2、API v1、MCP 16 工具、25 项自动化测试）
+> 最后同步时间：2026-11-29（对应 SQLite Schema v3、API v1、MCP 22 工具、智能记账自动分类与多维统计引擎）
 
 ---
 
@@ -24,27 +24,33 @@
 
 ```text
 Kanade_Bank/
-├── youyu_store.py                 # SQLite 存储层：Schema v2、v1→v2 迁移、校验、CRUD、快照、备份导入导出
+├── youyu_classify.py              # 标准分类引擎：12 支出/6 收入二级词典、同义词与支付方式归一化、内置词库与优先级分类
+├── youyu_store.py                 # SQLite 存储层：Schema v3、v1/v2→v3 无损迁移、category_rules、只读统计视图、CRUD 与备份
+├── youyu_stats.py                 # 多维统计引擎：多周期聚合、公平环比、Top 商户、标签、趋势、大额/高频小额洞察、分类子预算
 ├── youyu_report.py                # 业务计算层：status 总览、写后回执与防错提示、月报、预算核销、买前试算、倒推与收益情景
-├── youyu_text.py                  # 纯函数渲染层：中文状态卡片、写后回执、月报、试算走势表、流水/调整/计划列表
+├── youyu_text.py                  # 纯函数渲染层：中文状态卡片、智能记账回执、多维统计报表、月报、试算走势表、规则与分类视图
 ├── youyu.py                       # 统一门面与 CLI：OPERATIONS JSON Schema、execute()、--format json|text、view 快照生成
-├── youyu_mcp.py                   # MCP stdio 服务端：暴露 16 个标准工具，严格 JSON-RPC 2.0 协议
-├── youyu_web.py                   # 本机 HTTP 服务：仅监听 127.0.0.1，Host/Origin 防护，同步网页与 SQLite
+├── youyu_mcp.py                   # MCP stdio 服务端：暴露 22 个标准工具，严格 JSON-RPC 2.0 协议
+├── youyu_web.py                   # 本机 HTTP 服务：仅监听 127.0.0.1，按需启停与闲置自动关闭，同步网页与 SQLite
 ├── work/
-│   └── purchase-impact.html       # 单文件响应式前端：6 大视图，同时支持纯静态 / 快照 / 实时三种运行模式
+│   └── purchase-impact.html       # 单文件响应式前端：6 大视图 + 分类统计占比、分类子预算、多条件筛选与智能分类弹窗
 ├── skills/
 │   └── youyu-ledger/
-│       ├── SKILL.md               # 便携式 Hermes Agent Skill（含意图路由与 6 条硬性铁律）
+│       ├── SKILL.md               # 便携式 Hermes Agent Skill v2.0（智能记账翻译协议 + 意图路由 + 6 条硬性铁律）
 │       ├── references/
+│       │   ├── category-taxonomy.md # 12 支出/6 收入二级分类速查与 10+ 口语翻译示例
 │       │   ├── hermes-setup.md    # 目标机接入 Hermes Agent 与 GitHub 同步升级步骤
-│       │   └── reply-templates.md # 标准化文字回复模板
+│       │   └── reply-templates.md # 标准化文字回执与多维统计模板
 │       └── scripts/
 │           └── install_hermes_skill.py  # 跨平台 Skill 安装脚本（软链/复制 + 打印 MCP YAML 配置）
 ├── tests/
 │   ├── __init__.py                # 支持直接运行 python3 -m unittest discover -v
 │   ├── test_ai_ledger.py          # 幂等写入与实际/预计隔离回归测试
 │   ├── test_p0_full.py            # 规格书 P0 全量验收测试（含 v1 迁移、MCP、HTTP、快照）
-│   └── test_conversational_api.py # 纯文字对话接口、回执提示、跨月快照、批处理、WAL、CLI/MCP/Skill 测试
+│   ├── test_conversational_api.py # 纯文字对话接口、回执提示、跨月快照、批处理、WAL、CLI/MCP/Skill 测试
+│   ├── test_web_on_demand.py      # 按需 Web UI 启停与闲置自动关闭测试
+│   ├── test_code_review_fixes.py  # 安全性、并发与边界回归测试
+│   └── test_smart_bookkeeping.py  # 智能记账分类、自学习规则、零门槛模式、多维统计与 v3 迁移测试
 ├── README.md                      # 项目快速上手入口
 ├── AGENTS.md                      # AI 助手操作规范与命令速查
 ├── PROJECT_GUIDE.md               # 本文件（架构、移植与维护总手册）
@@ -55,9 +61,9 @@ Kanade_Bank/
 ### 模块依赖关系
 
 ```text
-CLI / 终端 (youyu.py) ──────┐
-MCP 客户端 (youyu_mcp.py) ──┼──► youyu.py :: execute() ──► youyu_store.py (SQLite WAL)
-本机网页   (youyu_web.py) ──┘          │
+CLI / 终端 (youyu.py) ──────┐                                 ┌──► youyu_classify.py (标准二级分类 & 自学习规则)
+MCP 客户端 (youyu_mcp.py) ──┼──► youyu.py :: execute() ───────┼──► youyu_stats.py    (多周期统计 / 洞察 / 子预算)
+本机网页   (youyu_web.py) ──┘          │                      ├──► youyu_store.py    (SQLite WAL Schema v3 + 视图)
                                        ├──► youyu_report.py (报表 / 试算 / 回执 / 防错提示)
                                        ├──► youyu_text.py   (纯函数中文文本渲染)
                                        └──► work/purchase-impact.html (实时页面 & 静态快照模板)
@@ -65,28 +71,30 @@ MCP 客户端 (youyu_mcp.py) ──┼──► youyu.py :: execute() ──► 
 
 ---
 
-## 3. SQLite 数据模型（Schema v2）
+## 3. SQLite 数据模型（Schema v3）
 
 - 默认数据库路径解析顺序：
   1. 显式传入 `--db <路径>`
   2. 环境变量 `YOUYU_DB`
   3. 仓库内默认路径 `.youyu/ledger.sqlite3`（已被 `.gitignore` 忽略）
-- SQLite 标识头：`PRAGMA application_id = 0x59555955`（ASCII `"YUYU"`），`PRAGMA user_version = 2`。
-- 兼容迁移：读取 v1 账本时只读兼容不改表；首次以写模式打开 v1 账本时自动无损升级到 v2（补充 `linked_plan_item` 列及新表）。
+- SQLite 标识头：`PRAGMA application_id = 0x59555955`（ASCII `"YUYU"`），`PRAGMA user_version = 3`。
+- 兼容迁移：读取 v1/v2 账本时只读兼容不改表；首次以写模式打开时自动无损升级到 v3（`transactions` 追加 8 列、`category_rules` 规则表、分析索引与 3 个只读统计视图）。
 
-### 四张核心表
+### 五张核心表与三张只读统计视图
 
-| 表名 | 作用 | 关键字段与约束 |
+| 对象 | 作用 | 关键字段与约束 |
 |---|---|---|
-| `plan` | 当前生效的储蓄计划（单例） | `singleton=1`, `revision`（乐观锁版本号）, `document`（JSON） |
-| `transactions` | 实际发生的收入与支出流水 | `id`（稳定主键）, `date`（YYYY-MM-DD）, `kind`（`income`/`expense`）, `amount_cents >= 0`, `category`, `note`, `linked_plan_item` |
+| `plan` | 当前生效的储蓄计划（单例） | `singleton=1`, `revision`（乐观锁版本号）, `document`（JSON，含可选 `plan_mode` 与 `category_budgets`） |
+| `transactions` | 实际发生的收入与支出流水 | `id`（稳定主键）, `date`（YYYY-MM-DD）, `kind`（`income`/`expense`）, `amount_cents >= 0`, `category`, `subcategory`, `merchant`, `tags_json`, `payment_method`, `occurred_time`, `note`, `raw_input`, `linked_plan_item`, `category_source`, `needs_review` |
+| `category_rules` | 用户自定义与纠错自学习分类规则 | `id`, `kind`, `match_type`（`merchant_exact`/`merchant_contains`/`keyword`/`regex`）, `pattern`, `category`, `subcategory`, `tags_json`, `linked_plan_item`, `priority`, `source`, `hit_count` |
 | `balance_adjustments` | 可追溯的余额核对差额 | `id`（主键）, `date`, `delta_cents`（可正可负）, `target_balance_cents`, `note` |
 | `plan_snapshots` | 按生效月份保留的历史计划快照 | `month`（YYYY-MM 主键）, `revision`, `document`（JSON） |
+| `v_daily_expense_summary` / `v_monthly_category_stats` / `v_merchant_stats` | SQLite 只读统计视图 | 分别按自然日、按月×一/二级分类、按月×商户聚合笔数与总额（分） |
 
 ### 关键字段约定
 
 - `plan` JSON 必填字段：`opening_date`、`opening_balance_cents`（允许负值）、`monthly_income_cents`（允许 `null` 表示未知/不固定）、`fixed_expenses`（每项含 `id`/`name`/`amount_cents`/`color`）、`minimum_savings_cents`、`goal_cents`（允许 `null`）。
-- `plan` JSON 可选字段：`monthly_income_overrides`（`{"YYYY-MM": cents}`）、`goal_deadline_month`（`YYYY-MM` 或 `null`）、`daily_budget_cents`、`annual_return_percent`（`> -100` 且 `<= 10000`，或 `null`）、`one_off_events`（每项含 `id`/`month`/`kind`/`amount_cents`/`name`）、`opening_month_remaining`（月中建账首月手动确认余量：`income_cents`、`fixed_expense_ids`、`daily_budget_cents`）。
+- `plan` JSON 可选字段：`monthly_income_overrides`（`{"YYYY-MM": cents}`）、`goal_deadline_month`（`YYYY-MM` 或 `null`）、`daily_budget_cents`、`annual_return_percent`（`> -100` 且 `<= 10000`，或 `null`）、`one_off_events`（每项含 `id`/`month`/`kind`/`amount_cents`/`name`）、`opening_month_remaining`（月中建账首月手动确认余量）、`plan_mode`（`"full"` 或 `"bookkeeping_only"`，默认 `"full"`）、`category_budgets`（`{"餐饮": 150000, ...}` 分类月度支出子预算）。
 - `transactions.linked_plan_item` 规范值：
   - `""`：普通日常收支（支出计入 `daily_spent_cents`，收入抵扣预计月薪）
   - `"fixed:<fixed_expense_id>"`：核销当月对应固定开支（不计入日常消费预算）
@@ -95,30 +103,36 @@ MCP 客户端 (youyu_mcp.py) ──┼──► youyu.py :: execute() ──► 
 
 ---
 
-## 4. 全部接口速查（18 个 API 操作）
+## 4. 全部接口速查（24 个操作：22 个 MCP 工具 + describe / view）
 
-其中 16 个操作同时暴露给 **MCP（`youyu_mcp.py`）** 和 **本机 Web（`youyu_web.py`）**；`describe` 与 `view` 仅通过 Python/CLI 调用（出于安全考虑，MCP 和 Web 不开放任意路径写文件）。
+其中 21 个账本操作同时暴露给 **MCP（`youyu_mcp.py`）** 和 **本机 Web（`youyu_web.py`）**，另有 MCP 专属按需生命周期工具 `web_ui`（对应 CLI `web start|status|stop`）；`describe` 与 `view` 仅通过 Python/CLI 调用（出于安全考虑，MCP 和 Web 不开放任意路径写文件）。
 
 | 操作名（CLI 子命令用 `-`） | 读写 | MCP/Web | 用途与关键参数 |
 |---|---|---|---|
+| `smart_record` | 写入 | 是 | **智能记账核心入口**（单笔 `item` 或批量 `items` 1–50 笔），自动运行分类优先级链、支持零门槛 `bookkeeping_only` 自动建库，默认返回 `compact` 回执与分类月累计/子预算进度 |
+| `classify_preview` | 只读 | 是 | 预览后端自动分类、规则命中、置信度与待付固定账单建议（绝不写库/不建库） |
+| `stats` | 只读 | 是 | 多维消费统计（`today`/`week`/`last_week`/`month`/`last_month`/`last_7d`/`last_30d`/`year`/`custom`、公平环比、二级分类、Top 商户、标签、支付方式、日/周/月趋势、大额/高频小额洞察、分类子预算预警与 `summary_text`） |
+| `categories` | 只读 | 是 | 返回 12 支出 + 6 收入标准二级分类词典、历史已用分类、自学习规则与当前分类子预算（不建库） |
+| `manage_rules` | 写入 | 是 | `list`/`upsert`/`delete` 分类规则；`upsert` 支持可选 `apply_to_existing: true` 历史匹配流水重分类 |
 | `describe` | 只读 | 仅 CLI/API | 输出完整 API 版本、单位说明与 JSON Schema |
-| `status` | 只读 | 是 | 一键总览（当前余额、今日/本月收支、日常预算剩余与日均可用、待付账单、目标进度、告警、`summary_text`）；未建账时安全返回 `initialized: false` |
+| `status` | 只读 | 是 | 一键总览（余额或记账模式、今日/本月收支、日均预算、分类子预算告警、待付账单、目标进度、`needs_review_count`、`summary_text`）；未建账时不建库 |
 | `plan` | 只读 | 是 | 读取当前计划文档与 `revision` |
 | `set_plan` | 写入 | 是 | 初始化（`expected_revision: 0`）或整体替换计划；支持 `effective_month`、`receipt_mode`、`as_of` |
-| `patch_plan` | 写入 | 是 | 局部更新计划（标量字段、增改删固定开支/单次款项、设置或传 `null` 清除逐月收入覆盖），需 `expected_revision >= 1` |
-| `record` | 写入 | 是 | 记一笔实际收支，同 ID 同内容可幂等重试；传 `receipt_mode: "compact"\|"detailed"` 返回回执与防重/固定账单匹配提示 |
+| `patch_plan` | 写入 | 是 | 局部更新计划（含 `set_category_budgets` 分类子预算与从 `bookkeeping_only` 自动升格 `full`），需 `expected_revision >= 1` |
+| `record` | 写入 | 是 | 记一笔结构化实际收支（支持 v3 扩展字段与可选 `auto_init`），同 ID 同内容幂等 |
 | `record_batch` | 写入 | 是 | 原子批量记账（1–100 笔），任一笔校验失败全部回滚，默认返回 `compact` 汇总回执 |
-| `correct` | 写入 | 是 | 按 `expected_original` 乐观锁更正流水（保留原 `id`） |
+| `correct` | 写入 | 是 | 按 `expected_original` 乐观锁更正流水，支持可选 `learn_rule` 同一事务沉淀自学习规则 |
 | `delete` | 写入 | 是 | 按 `expected_original` 乐观锁删除流水 |
 | `reconcile` | 写入 | 是 | 核对真实余额并记录可追溯差额（不计入收支），同 ID 同内容幂等 |
 | `delete_adjustment` | 写入 | 是 | 按 `expected_original` 乐观锁撤销误录的余额核对记录 |
-| `entries` | 只读 | 是 | 按 `start`/`end`/`kind`/`category`/`keyword`/`limit`/`order` 条件检索流水 |
+| `entries` | 只读 | 是 | 按 `start`/`end`/`kind`/`category`/`subcategory`/`merchant`/`tag`/`payment_method`/`needs_review`/`min_amount_cents`/`max_amount_cents`/`keyword`/`limit`/`order` 检索流水 |
 | `adjustments` | 只读 | 是 | 按可选 `start`/`end` 查询余额核对记录 |
-| `report` | 只读 | 是 | 月度实际收支、分类占比、日常预算、待付账单、环比（双完整月）及支持流水 ID；支持 `include_text: true` |
+| `report` | 只读 | 是 | 月度实际收支、一/二级分类占比、日常与分类子预算、待付账单、环比及支持流水 ID；支持 `include_text: true` |
 | `simulate` | 只读 | 是 | 基于截止日账面余额，模拟未来 1–120 个完整月「不买 / 只买一次 / 每月重复」、目标截止倒推、最少储蓄可行性与独立收益情景；支持 `include_text: true` |
-| `export_backup` | 只读 | 是 | 导出完整 `youyu-ledger-backup` JSON（含计划、流水、余额调整、历史快照） |
-| `import_backup` | 写入 | 是 | 校验并原子恢复整份备份；覆盖已有账本需显式传 `replace: true` |
+| `export_backup` | 只读 | 是 | 导出完整 `youyu-ledger-backup` JSON（Schema v3 含 `category_rules`） |
+| `import_backup` | 写入 | 是 | 校验并原子恢复 v1/v2/v3 整份备份；覆盖已有账本需显式传 `replace: true` |
 | `view` | 只读 | 仅 CLI/API | 生成独立离线 HTML 交互报告快照（含该月实际报告，网页试算不回写数据库） |
+| `web_ui` | 生命周期 | MCP / CLI (`web`) | 按需启停本机 Web UI（默认闲置 900 秒自动关闭，不影响后台 SQLite） |
 
 ### 网页单文件（`work/purchase-impact.html`）的三种运行模式
 
@@ -297,11 +311,11 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --dry-run
 
 ## 8. 当前完成度与后续规划（P1）
 
-- **已完成（P0 + 纯文字 AI 托管）**：
-  - 全部 6 个网页视图（试买影响、年度对照、储蓄走势、固定开支与单次计划/逐月覆盖/首月余量、最少储蓄、账单与预算）；
-  - 本机 SQLite 实时同步、离线 HTML 快照、完整备份导入导出、v1→v2 无损迁移；
-  - CLI（JSON/Text 双模式）、MCP 16 工具、便携式 Hermes Agent Skill 与自动化安装脚本；
-  - 25 项单元测试全覆盖。
+- **已完成（P0 + 智能记账与多维统计 + 按需 Web UI）**：
+  - 全部 6 个网页视图 + 「账单与预算」分类占比条形图、分类月度子预算管理、多条件筛选与弹窗智能分类；
+  - 本机 SQLite WAL 实时同步、离线 HTML 快照、完整备份导入导出、v1/v2→v3 无损迁移、只读统计视图；
+  - CLI（JSON/Text 双模式）、MCP 22 工具、标准二级分类与自学习规则引擎、零门槛 `bookkeeping_only` 模式、按需 Web UI 闲置自动关闭、便携式 Hermes Agent Skill v2.0 与自动化安装脚本；
+  - 46 项单元测试全覆盖。
 - **后续可选演进（规格书 P1）**：
   - 多储蓄目标管理或可保存的多套对比情景；
   - 分阶段收支计划与独立计息资金池；

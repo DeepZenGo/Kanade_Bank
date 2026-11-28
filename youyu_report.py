@@ -4,6 +4,7 @@ from calendar import monthrange
 from datetime import date
 import math
 
+from youyu_stats import evaluate_category_budgets
 from youyu_store import MAX_CENTS
 
 
@@ -86,14 +87,27 @@ def _flow(rows):
     groups = {"income": {}, "expense": {}}
     for row in rows:
         group = groups[row["kind"]].setdefault(row["category"], {
-            "category": row["category"], "amount_cents": 0, "transaction_ids": [],
+            "category": row["category"], "amount_cents": 0, "transaction_ids": [], "_subs": {},
         })
         group["amount_cents"] += row["amount_cents"]
         group["transaction_ids"].append(row["id"])
-    categories = {
-        kind: sorted(entries.values(), key=lambda g: (-g["amount_cents"], g["category"]))
-        for kind, entries in groups.items()
-    }
+        sub = (row.get("subcategory") or "").strip()
+        if sub:
+            sg = group["_subs"].setdefault(sub, {"subcategory": sub, "amount_cents": 0, "count": 0})
+            sg["amount_cents"] += row["amount_cents"]
+            sg["count"] += 1
+    categories = {}
+    for kind, entries in groups.items():
+        cat_list = []
+        for g in sorted(entries.values(), key=lambda item: (-item["amount_cents"], item["category"])):
+            subs = sorted(g["_subs"].values(), key=lambda x: (-x["amount_cents"], x["subcategory"]))
+            cat_list.append({
+                "category": g["category"],
+                "amount_cents": g["amount_cents"],
+                "transaction_ids": g["transaction_ids"],
+                "subcategories": subs,
+            })
+        categories[kind] = cat_list
     income = sum(g["amount_cents"] for g in categories["income"])
     expense = sum(g["amount_cents"] for g in categories["expense"])
     return {
@@ -103,6 +117,28 @@ def _flow(rows):
         "categories": categories,
         "transaction_ids": [r["id"] for r in rows],
     }
+
+
+_NON_SALARY_INCOME_KEYWORDS = (
+    "退款",
+    "退费",
+    "报销",
+    "返现",
+    "aa",
+    "兼职",
+    "副业",
+    "奖金",
+    "分红",
+    "理财",
+    "利息",
+    "红包",
+    "礼金",
+)
+
+
+def _is_non_salary_income_category(category):
+    norm = (category or "").strip().lower()
+    return any(kw in norm for kw in _NON_SALARY_INCOME_KEYWORDS)
 
 
 def _month_budget_and_bills(eff_plan, period_rows, month, closing_balance, *, is_mid_month_start, is_in_progress):
@@ -117,10 +153,11 @@ def _month_budget_and_bills(eff_plan, period_rows, month, closing_balance, *, is
         if row["kind"] == "income":
             if linked.startswith("one_off:"):
                 paid_one_off_ids.add(linked.split(":", 1)[1])
-            else:
+            elif linked == "income:salary":
                 regular_income_recorded_cents += row["amount_cents"]
-                if linked == "income:salary":
-                    salary_linked = True
+                salary_linked = True
+            elif not _is_non_salary_income_category(row.get("category")):
+                regular_income_recorded_cents += row["amount_cents"]
         else:
             if linked.startswith("fixed:"):
                 paid_fixed_ids.add(linked.split(":", 1)[1])
@@ -259,6 +296,7 @@ def monthly_report(plan, transactions, month, as_of, adjustments=(), month_plan_
 
     is_mid_month_start = (month == plan["opening_date"][:7] and opening.day > 1)
     budget_status = None
+    category_budgets = []
     if observable:
         budget_status = _month_budget_and_bills(
             eff_plan,
@@ -268,6 +306,7 @@ def monthly_report(plan, transactions, month, as_of, adjustments=(), month_plan_
             is_mid_month_start=is_mid_month_start,
             is_in_progress=(last < end),
         )
+        category_budgets = evaluate_category_budgets(eff_plan.get("category_budgets") or {}, period_rows)
 
     change = None
     if status == "full_month" and period_rows and opening < start:
@@ -299,6 +338,7 @@ def monthly_report(plan, transactions, month, as_of, adjustments=(), month_plan_
         "actual": actual,
         "planned": planned,
         "budget_and_bills": budget_status,
+        "category_budgets": category_budgets,
         "month_over_month": change,
     }
 
@@ -426,12 +466,14 @@ def simulate(
                     ret_bal[name] = None
                     ret_gains_this_month[name] = None
                     ret_balances_this_month[name] = None
+                    if i <= horizon_months:
+                        ret_total_gain[name] = None
                 else:
                     gain = _round_half_away(max(ret_bal[name], 0) * monthly_rate)
                     ret_bal[name] = ret_bal[name] + gain + deltas[name]
                     ret_gains_this_month[name] = gain
                     ret_balances_this_month[name] = ret_bal[name]
-                    if i <= horizon_months:
+                    if i <= horizon_months and ret_total_gain[name] is not None:
                         ret_total_gain[name] += gain
 
         if deadline_offset == i:
@@ -449,7 +491,7 @@ def simulate(
             if goal is not None:
                 if hit[name] is None and cur >= goal:
                     hit[name] = i
-                elif hit[name] is not None and fell_below[name] is None and cur < goal:
+                elif i <= horizon_months and hit[name] is not None and fell_below[name] is None and cur < goal:
                     fell_below[name] = i
 
         if i <= horizon_months:
@@ -588,7 +630,14 @@ def simulate(
              "period_deduction_cents": item["amount_cents"] * horizon_months}
             for item in plan["fixed_expenses"]
         ],
-        "minimum_savings": [floor_data[floor] for floor in plan["minimum_savings_cents"]],
+        "minimum_savings": [
+            {
+                **floor_data[floor],
+                "shortfall_months": [dict(m) for m in floor_data[floor]["shortfall_months"]],
+                "unknown_income_months": list(floor_data[floor]["unknown_income_months"]),
+            }
+            for floor in plan["minimum_savings_cents"]
+        ],
         "assumptions": {
             "first_month": "next_full_calendar_month",
             "unbooked_remainder_of_as_of_month": "excluded",
@@ -757,6 +806,10 @@ def ledger_status(
     known_income_cats = sorted({r["category"] for r in transactions if r["kind"] == "income"})
 
     recent = sorted(observable_rows, key=lambda r: (r["date"], r["id"]), reverse=True)[:recent_limit]
+    plan_mode = plan.get("plan_mode", "full")
+    balance_tracked = plan_mode != "bookkeeping_only"
+    needs_review_count = sum(1 for r in observable_rows if r.get("needs_review"))
+    cat_budgets = rep.get("category_budgets") or []
 
     alerts = []
     if cov["status"] == "before_opening":
@@ -765,7 +818,7 @@ def ledger_status(
             "level": "info",
             "message": f"统计日期 {as_of} 早于账本起算日 {plan['opening_date']}，暂无可统计余额。",
         })
-    if cur_bal is not None and cur_bal < 0:
+    if balance_tracked and cur_bal is not None and cur_bal < 0:
         alerts.append({
             "code": "negative_balance",
             "level": "warning",
@@ -784,12 +837,34 @@ def ledger_status(
                 "level": "info",
                 "message": f"本月日常预算已使用 {budget_info['usage_percent']:.1f}%。",
             })
-        if budget_info["is_mid_month_start"] and not budget_info["remainder_confirmed"]:
+        if balance_tracked and budget_info["is_mid_month_start"] and not budget_info["remainder_confirmed"]:
             alerts.append({
                 "code": "mid_month_unconfirmed",
                 "level": "info",
                 "message": "本月为月中建账且尚未确认本月剩余收支余量，月末预计仅供参考。",
             })
+    for cb in cat_budgets:
+        if cb["status"] == "exceeded":
+            alerts.append({
+                "code": "category_budget_exceeded",
+                "level": "warning",
+                "category": cb["category"],
+                "message": f"本月「{cb['category']}」分类预算已超支（已花 ¥{cb['spent_cents'] / 100:,.2f} / ¥{cb['budget_cents'] / 100:,.2f}）。",
+            })
+        elif cb["status"] == "warning":
+            alerts.append({
+                "code": "category_budget_high",
+                "level": "info",
+                "category": cb["category"],
+                "message": f"本月「{cb['category']}」分类预算已使用 {cb['usage_percent']:.1f}%。",
+            })
+    if needs_review_count > 0:
+        alerts.append({
+            "code": "pending_review_entries",
+            "level": "info",
+            "count": needs_review_count,
+            "message": f"当前有 {needs_review_count} 笔待复核分类的流水，可随时说“查看待复核账单”一键确认。",
+        })
 
     return {
         "initialized": True,
@@ -798,7 +873,10 @@ def ledger_status(
         "currency": "CNY",
         "amount_unit": "cent",
         "plan_revision": plan_revision,
+        "plan_mode": plan_mode,
+        "needs_review_count": needs_review_count,
         "balance": {
+            "balance_tracked": balance_tracked,
             "current_balance_cents": cur_bal,
             "opening_date": plan["opening_date"],
             "opening_balance_cents": plan["opening_balance_cents"],
@@ -822,6 +900,7 @@ def ledger_status(
             "top_expense_categories": top_expense_cats,
         },
         "budget": budget_info,
+        "category_budgets": cat_budgets,
         "pending_bills": pending_bills,
         "goal": goal_info,
         "known_categories": {
@@ -857,6 +936,7 @@ def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
         })
         return hints
 
+    tx_merchant_low = (tx.get("merchant") or "").strip().lower()
     dups = [
         r["id"]
         for r in all_rows
@@ -864,7 +944,10 @@ def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
         and r["date"] == tx["date"]
         and r["kind"] == tx["kind"]
         and r["amount_cents"] == tx["amount_cents"]
-        and r["category"] == tx["category"]
+        and (
+            r["category"] == tx["category"]
+            or (tx_merchant_low and (r.get("merchant") or "").strip().lower() == tx_merchant_low)
+        )
     ]
     if dups:
         hints.append({
@@ -874,6 +957,41 @@ def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
             "existing_ids": dups,
             "message": f"同日同金额同分类已有流水（{', '.join(dups)}），如属重复记账可撤回 {tx['id']}。",
         })
+
+    if tx.get("needs_review"):
+        hints.append({
+            "code": "needs_review",
+            "level": "info",
+            "transaction_id": tx["id"],
+            "message": f"该笔流水暂归类为「{tx['category']}」并标记待复核，直接告诉用途或目标分类即可更正并记住规则。",
+        })
+
+    if tx["kind"] == "expense" and month_report:
+        for cb in month_report.get("category_budgets") or []:
+            if cb["category"] == tx["category"]:
+                if cb["status"] == "exceeded":
+                    hints.append({
+                        "code": "category_budget_exceeded",
+                        "level": "warning",
+                        "transaction_id": tx["id"],
+                        "category": cb["category"],
+                        "message": (
+                            f"本月「{cb['category']}」已花 ¥{cb['spent_cents'] / 100:,.2f}，"
+                            f"超出分类预算 ¥{cb['budget_cents'] / 100:,.2f}（超支 ¥{cb['over_cents'] / 100:,.2f}）。"
+                        ),
+                    })
+                elif cb["status"] == "warning":
+                    hints.append({
+                        "code": "category_budget_high",
+                        "level": "info",
+                        "transaction_id": tx["id"],
+                        "category": cb["category"],
+                        "message": (
+                            f"本月「{cb['category']}」分类预算已使用 {cb['usage_percent']:.1f}%"
+                            f"（剩余 ¥{cb['remaining_cents'] / 100:,.2f}）。"
+                        ),
+                    })
+                break
 
     if not tx.get("linked_plan_item"):
         bb = month_report.get("budget_and_bills") if month_report else None
@@ -930,6 +1048,8 @@ def build_action_receipt(
     snapshot_resolver=None,
     idempotent_replay=False,
     changed_fields=None,
+    learned_rule=None,
+    auto_initialized_plan=False,
 ):
     """Build a post-write receipt combining current ledger status, backdate context, and safety hints."""
     status = ledger_status(
@@ -946,6 +1066,7 @@ def build_action_receipt(
     hints = []
     entry_day_summary = None
     entry_month_summary = None
+    category_month_summaries = []
 
     tx_list = []
     if target_tx is not None:
@@ -969,11 +1090,12 @@ def build_action_receipt(
         return month_reports_cache[tx_month]
 
     month_reports_cache = {}
+    seen_cat_months = set()
     for item in tx_list:
         tx = item["transaction"]
         tx_month = tx["date"][:7]
         mrep = _get_month_report(tx_month, max(as_of, tx["date"]))
-        if action in ("record", "record_batch", "correct"):
+        if action in ("record", "record_batch", "smart_record", "correct"):
             hints.extend(
                 _tx_hints(
                     tx,
@@ -983,6 +1105,27 @@ def build_action_receipt(
                     idempotent_replay=item["idempotent_replay"],
                 )
             )
+            cat_key = (tx_month, tx["kind"], tx["category"])
+            if cat_key not in seen_cat_months:
+                seen_cat_months.add(cat_key)
+                cat_match = next(
+                    (c for c in mrep["actual"]["categories"][tx["kind"]] if c["category"] == tx["category"]),
+                    None,
+                )
+                cb_match = (
+                    next((cb for cb in (mrep.get("category_budgets") or []) if cb["category"] == tx["category"]), None)
+                    if tx["kind"] == "expense"
+                    else None
+                )
+                if cat_match is not None:
+                    category_month_summaries.append({
+                        "month": tx_month,
+                        "kind": tx["kind"],
+                        "category": tx["category"],
+                        "amount_cents": cat_match["amount_cents"],
+                        "count": len(cat_match["transaction_ids"]),
+                        "budget": cb_match,
+                    })
 
     if action == "reconcile" and idempotent_replay and target_adjustment is not None:
         hints.append({
@@ -990,6 +1133,13 @@ def build_action_receipt(
             "level": "info",
             "adjustment_id": target_adjustment["id"],
             "message": f"余额核对记录 {target_adjustment['id']} 已存在且内容一致，未重复调整。",
+        })
+
+    if auto_initialized_plan:
+        hints.append({
+            "code": "auto_initialized_bookkeeping_ledger",
+            "level": "info",
+            "message": "已自动开启「智能记账模式」本地账本，随时补充存款/月薪即可联动余额与买前试算。",
         })
 
     if target_tx is not None and target_tx["date"] != as_of:
@@ -1027,8 +1177,11 @@ def build_action_receipt(
         "as_of": as_of,
         "idempotent_replay": idempotent_replay,
         "changed_fields": changed_fields,
+        "learned_rule": learned_rule,
+        "auto_initialized_plan": auto_initialized_plan,
         "status": status,
         "entry_day_summary": entry_day_summary,
         "entry_month_summary": entry_month_summary,
+        "category_month_summaries": category_month_summaries,
         "hints": hints,
     }
