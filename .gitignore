@@ -1,0 +1,10 @@
+.youyu/
+__pycache__/
+*.pyc
+.DS_Store
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+youyu-backup-*.json
+youyu-plan-*.json
+report.html

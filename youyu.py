@@ -1,0 +1,844 @@
+"""Youyu local ledger API. CLI, MCP, and local web server share execute() and its schemas."""
+
+import argparse
+from contextlib import closing
+from datetime import date
+import errno
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+from youyu_report import (
+    build_action_receipt,
+    ledger_status,
+    monthly_report,
+    simulate,
+    uninitialized_status,
+)
+from youyu_store import (
+    MAX_CENTS,
+    delete_adjustment,
+    delete_transaction,
+    export_bundle,
+    get_plan,
+    get_plan_snapshot_for_month,
+    import_bundle,
+    list_adjustments,
+    list_plan_snapshots,
+    list_transactions,
+    open_db,
+    patch_plan,
+    put_plan,
+    put_transaction_with_meta,
+    put_transactions_batch,
+    reconcile_balance_with_meta,
+    replace_transaction,
+    validate_adjustment,
+    validate_adjustment_record,
+    validate_bundle,
+    validate_month,
+    validate_plan,
+    validate_transaction,
+)
+from youyu_text import (
+    render_adjustments,
+    render_entries,
+    render_plan,
+    render_receipt,
+    render_report,
+    render_simulate,
+    render_status,
+)
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_DB = ROOT / ".youyu" / "ledger.sqlite3"
+API_VERSION = 1
+INJECT_MARKER = "<!--YOUYU-INJECT-->"
+
+
+def resolve_default_db():
+    env_path = os.environ.get("YOUYU_DB", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return DEFAULT_DB
+
+
+def object_schema(properties, required=()):
+    return {"type": "object", "properties": properties, "required": list(required),
+            "additionalProperties": False}
+
+
+def operation(description, props, required=(), *, read=True):
+    return {"description": description, "inputSchema": object_schema(props, required), "readOnly": read}
+
+
+TEXT = {"type": "string"}
+DAY = {"type": "string", "format": "date"}
+MONTH = {"type": "string", "pattern": r"^[0-9]{4}-(0[1-9]|1[0-2])$"}
+NULLABLE_MONTH = {"anyOf": [MONTH, {"type": "null"}]}
+MONEY = {"type": "integer", "minimum": 0, "maximum": MAX_CENTS}
+SIGNED_MONEY = {"type": "integer", "minimum": -MAX_CENTS, "maximum": MAX_CENTS}
+NULLABLE_MONEY = {"anyOf": [MONEY, {"type": "null"}]}
+NULLABLE_RETURN = {"anyOf": [{"type": "number", "exclusiveMinimum": -100, "maximum": 10000}, {"type": "null"}]}
+BILL = {"id": TEXT, "name": TEXT, "amount_cents": MONEY, "color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"}}
+ONE_OFF = object_schema({
+    "id": TEXT,
+    "month": MONTH,
+    "kind": {"enum": ["income", "expense"]},
+    "amount_cents": MONEY,
+    "name": TEXT,
+}, ("id", "month", "kind", "amount_cents", "name"))
+OPENING_REMAINING = {
+    "anyOf": [
+        object_schema({
+            "income_cents": NULLABLE_MONEY,
+            "fixed_expense_ids": {"type": "array", "items": TEXT},
+            "daily_budget_cents": NULLABLE_MONEY,
+        }),
+        {"type": "null"},
+    ]
+}
+TX = object_schema({
+    "id": {"type": "string", "description": "Stable source ID; reuse for retries."},
+    "date": DAY, "kind": {"enum": ["income", "expense"]}, "amount_cents": MONEY,
+    "category": TEXT, "note": TEXT,
+    "linked_plan_item": {
+        "type": "string",
+        "description": "Optional plan link such as fixed:<id>, one_off:<id>, or income:salary.",
+    },
+}, ("id", "date", "kind", "amount_cents", "category"))
+ADJUSTMENT = object_schema({
+    "id": {"type": "string", "description": "Stable reconciliation ID; reuse for retries."},
+    "date": DAY,
+    "actual_balance_cents": {**SIGNED_MONEY, "description": "User-verified actual balance at end of date."},
+    "note": TEXT,
+}, ("id", "date", "actual_balance_cents"))
+ADJUSTMENT_RECORD = object_schema({
+    "id": TEXT,
+    "date": DAY,
+    "delta_cents": SIGNED_MONEY,
+    "target_balance_cents": {"anyOf": [SIGNED_MONEY, {"type": "null"}]},
+    "note": TEXT,
+}, ("id", "date", "delta_cents"))
+PLAN = object_schema({
+    "opening_date": {**DAY, "description": "Balance at the start of this date, before any recorded entries that day."},
+    "opening_balance_cents": SIGNED_MONEY,
+    "monthly_income_cents": {**NULLABLE_MONEY, "description": "Default estimated monthly take-home income."},
+    "monthly_income_overrides": {"type": "object", "propertyNames": MONTH, "additionalProperties": MONEY,
+                                 "description": "Per-month estimated net income; overrides the default."},
+    "fixed_expenses": {"type": "array", "items": object_schema(BILL, BILL)},
+    "minimum_savings_cents": {"type": "array", "items": MONEY},
+    "goal_cents": NULLABLE_MONEY,
+    "goal_deadline_month": {**NULLABLE_MONTH, "description": "Optional YYYY-MM target deadline for monthly gap calculation."},
+    "daily_budget_cents": {**NULLABLE_MONEY, "description": "Optional shared monthly daily-spending budget excluding fixed bills."},
+    "annual_return_percent": {**NULLABLE_RETURN, "description": "Optional effective annual return % (> -100) for comparison curve."},
+    "one_off_events": {"type": "array", "items": ONE_OFF, "description": "Optional planned one-off income or expense events."},
+    "opening_month_remaining": {**OPENING_REMAINING, "description": "Optional manually confirmed remainder for a mid-month start."},
+}, ("opening_date", "opening_balance_cents", "monthly_income_cents", "fixed_expenses",
+    "minimum_savings_cents", "goal_cents"))
+
+RECEIPT_MODE = {
+    "enum": ["none", "compact", "detailed"],
+    "description": "Optional post-write receipt detail: none (legacy raw output), compact, or detailed.",
+}
+FIXED_EXPENSE_PATCH = object_schema({
+    "id": TEXT,
+    "name": TEXT,
+    "amount_cents": MONEY,
+    "color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+}, ("id",))
+ONE_OFF_PATCH = object_schema({
+    "id": TEXT,
+    "month": MONTH,
+    "kind": {"enum": ["income", "expense"]},
+    "amount_cents": MONEY,
+    "name": TEXT,
+}, ("id",))
+PLAN_PATCH = {
+    **object_schema({
+        "opening_date": DAY,
+        "opening_balance_cents": SIGNED_MONEY,
+        "monthly_income_cents": NULLABLE_MONEY,
+        "minimum_savings_cents": {"type": "array", "items": MONEY},
+        "goal_cents": NULLABLE_MONEY,
+        "goal_deadline_month": NULLABLE_MONTH,
+        "daily_budget_cents": NULLABLE_MONEY,
+        "annual_return_percent": NULLABLE_RETURN,
+        "opening_month_remaining": OPENING_REMAINING,
+        "upsert_fixed_expenses": {"type": "array", "items": FIXED_EXPENSE_PATCH},
+        "remove_fixed_expense_ids": {"type": "array", "items": TEXT},
+        "upsert_one_off_events": {"type": "array", "items": ONE_OFF_PATCH},
+        "remove_one_off_event_ids": {"type": "array", "items": TEXT},
+        "set_monthly_income_overrides": {
+            "type": "object",
+            "propertyNames": MONTH,
+            "additionalProperties": NULLABLE_MONEY,
+            "description": "Set YYYY-MM income overrides in fen; pass null to remove an override.",
+        },
+    }),
+    "minProperties": 1,
+}
+
+OPERATIONS = {
+    "describe": operation("Discover the API, amount units, and request schemas.", {}),
+    "status": operation(
+        "Read a one-call dashboard of current balance, today/month spend, daily budget remaining & per-day allowance, "
+        "pending fixed/one-off bills, goal progress, recent entries, alerts, and standardized Chinese summary_text. "
+        "Safely reports initialized=false when the ledger has not been set up yet.",
+        {
+            "as_of": DAY,
+            "detail": {"enum": ["compact", "detailed"]},
+            "recent_limit": {"type": "integer", "minimum": 0, "maximum": 50},
+        },
+    ),
+    "plan": operation("Read the current plan and revision.", {}),
+    "set_plan": operation(
+        "Initialize or replace a complete plan, checking its revision; 0 means initialization.",
+        {
+            "plan": PLAN,
+            "expected_revision": {"type": "integer", "minimum": 0},
+            "effective_month": MONTH,
+            "receipt_mode": RECEIPT_MODE,
+            "as_of": DAY,
+        },
+        ("plan", "expected_revision"),
+        read=False,
+    ),
+    "patch_plan": operation(
+        "Apply a validated partial update to an existing plan (scalar fields, upsert/remove fixed expenses or one-off "
+        "events, set/clear monthly income overrides) with expected_revision optimistic locking.",
+        {
+            "patch": PLAN_PATCH,
+            "expected_revision": {"type": "integer", "minimum": 1},
+            "effective_month": MONTH,
+            "receipt_mode": RECEIPT_MODE,
+            "as_of": DAY,
+        },
+        ("patch", "expected_revision"),
+        read=False,
+    ),
+    "record": operation(
+        "Book one actual income or expense. The same ID and content can be safely retried. "
+        "Pass receipt_mode='compact' or 'detailed' to immediately receive updated totals, budget, balance, hints, and summary_text.",
+        {"transaction": TX, "receipt_mode": RECEIPT_MODE, "as_of": DAY},
+        ("transaction",),
+        read=False,
+    ),
+    "record_batch": operation(
+        "Atomically book multiple actual transactions (1-100) in one write and return a single aggregated receipt. "
+        "Defaults receipt_mode to 'compact'.",
+        {
+            "transactions": {"type": "array", "items": TX, "minItems": 1, "maxItems": 100},
+            "receipt_mode": RECEIPT_MODE,
+            "as_of": DAY,
+        },
+        ("transactions",),
+        read=False,
+    ),
+    "correct": operation(
+        "Correct one recorded entry if its original content still matches.",
+        {"replacement": TX, "expected_original": TX, "receipt_mode": RECEIPT_MODE, "as_of": DAY},
+        ("replacement", "expected_original"),
+        read=False,
+    ),
+    "delete": operation(
+        "Delete one recorded entry if its current content matches expected_original.",
+        {"expected_original": TX, "receipt_mode": RECEIPT_MODE, "as_of": DAY},
+        ("expected_original",),
+        read=False,
+    ),
+    "reconcile": operation(
+        "Record a traceable balance adjustment to align book cash with actual verified balance.",
+        {"adjustment": ADJUSTMENT, "receipt_mode": RECEIPT_MODE, "as_of": DAY},
+        ("adjustment",),
+        read=False,
+    ),
+    "delete_adjustment": operation(
+        "Delete one recorded balance reconciliation adjustment if its current content matches expected_original.",
+        {"expected_original": ADJUSTMENT_RECORD, "receipt_mode": RECEIPT_MODE, "as_of": DAY},
+        ("expected_original",),
+        read=False,
+    ),
+    "entries": operation(
+        "List booked transactions within optional inclusive bounds and optional kind/category/keyword/limit/order filters.",
+        {
+            "start": DAY,
+            "end": DAY,
+            "kind": {"enum": ["income", "expense"]},
+            "category": TEXT,
+            "keyword": TEXT,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+            "order": {"enum": ["asc", "desc"]},
+        },
+    ),
+    "adjustments": operation("List balance reconciliation adjustments within optional inclusive bounds.",
+                             {"start": DAY, "end": DAY}),
+    "report": operation(
+        "Review a month's recorded cash flow, categories, budget/pending bills, coverage and supporting transaction IDs. "
+        "The cutoff defaults to today; month defaults to the cutoff month. Pass include_text=true for standardized summary_text.",
+        {"month": MONTH, "as_of": DAY, "include_text": {"type": "boolean"}},
+    ),
+    "simulate": operation(
+        "Compare not buying, buying once, and recurring spending from the next full month. "
+        "Uses booked balance at cutoff, net income overrides, fixed costs, one-off events, optional daily budget, "
+        "goal deadline back-calculation, and optional return scenario; never books a purchase. "
+        "Pass include_text=true for standardized summary_text with a milestone forecast table.",
+        {
+            "as_of": DAY,
+            "price_cents": MONEY,
+            "monthly_extra_cents": {**MONEY, "description": "Total monthly purchases including the first. Defaults to price_cents."},
+            "horizon_months": {"type": "integer", "minimum": 1, "maximum": 120},
+            "annual_return_percent": NULLABLE_RETURN,
+            "include_daily_budget": {"type": "boolean"},
+            "goal_deadline_month": NULLABLE_MONTH,
+            "include_text": {"type": "boolean"},
+        },
+        ("price_cents",),
+    ),
+    "export_backup": operation("Export the complete local ledger (plan, transactions, adjustments, snapshots) as JSON.", {}),
+    "import_backup": operation("Validate and restore a full ledger backup bundle. Pass replace=true to overwrite existing data.",
+                               {"bundle": {"type": "object"}, "replace": {"type": "boolean"}},
+                               ("bundle",), read=False),
+    "view": operation("Write a new local HTML snapshot with the actual monthly report and interactive plan.",
+                      {"month": MONTH, "as_of": DAY, "output": TEXT}, ("output",)),
+}
+
+
+def render_app_html(*, snapshot=None, live=False, title=None):
+    """Build a complete UTF-8 HTML document from the single-source UI template."""
+    template = (ROOT / "work" / "purchase-impact.html").read_text(encoding="utf-8")
+    injected = ""
+    if snapshot is not None:
+        data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).replace("<", r"\u003c")
+        injected = '<script type="application/json" id="youyu-ai-view">' + data + "</script>"
+    elif live:
+        injected = '<script type="application/json" id="youyu-live-config">{"live":true}</script>'
+
+    if INJECT_MARKER in template:
+        html = template.replace(INJECT_MARKER, injected, 1)
+        if title:
+            start_tag, end_tag = "<title>", "</title>"
+            i, j = html.find(start_tag), html.find(end_tag)
+            if 0 <= i < j:
+                html = html[: i + len(start_tag)] + title + html[j:]
+        return html
+
+    page_title = title or "有余 · 本地账本报告"
+    return (
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + page_title + "</title>"
+        "<style>:root{color-scheme:light dark}body{max-width:1120px;margin:0 auto}"
+        "body [hidden]{display:none!important}</style><body>"
+        + injected + "\n" + template + "</body></html>"
+    )
+
+
+def write_view(output, snapshot):
+    dest = Path(output).expanduser().resolve()
+    if dest.suffix.lower() != ".html":
+        raise ValueError("view output must be a new .html file")
+    html = render_app_html(snapshot=snapshot, title="有余 · 本地账本报告")
+    # Publish the completed private file atomically without overwriting existing files;
+    # fall back to O_CREAT|O_EXCL when hard links are unsupported (e.g. FAT32/exFAT USB drives).
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(html)
+            f.flush()
+            try:
+                os.link(temp, dest)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS, errno.EACCES):
+                    raise
+                fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as out_stream:
+                        out_stream.write(html)
+                        out_stream.flush()
+                except BaseException:
+                    dest.unlink(missing_ok=True)
+                    raise
+        finally:
+            temp.unlink(missing_ok=True)
+    return {"path": str(dest), "as_of": snapshot["as_of"], "month": snapshot["actual_report"]["month"]}
+
+
+def _resolve_month_snapshot(db, month):
+    snapshots = list_plan_snapshots(db)
+    if not snapshots:
+        return None
+    latest_month = max(snapshots.keys())
+    if month >= latest_month:
+        return None
+    eligible = [m for m in snapshots if m <= month]
+    if not eligible:
+        return None
+    return snapshots[max(eligible)]
+
+
+def _validate_receipt_mode(value, default="none"):
+    mode = default if value is None else value
+    if mode not in ("none", "compact", "detailed"):
+        raise ValueError("receipt_mode must be none, compact, or detailed")
+    return mode
+
+
+def _build_receipt_envelope(
+    db,
+    action,
+    payload_fields,
+    receipt_mode,
+    *,
+    as_of=None,
+    fallback_min_date=None,
+    target_tx=None,
+    target_tx_items=None,
+    target_adjustment=None,
+    idempotent_replay=False,
+    changed_fields=None,
+):
+    envelope = get_plan(db)
+    plan = envelope["plan"]
+    if as_of is not None:
+        cutoff = as_of
+    else:
+        today_str = date.today().isoformat()
+        cutoff = max(today_str, fallback_min_date) if fallback_min_date else today_str
+    rows = list_transactions(db)
+    adjs = list_adjustments(db)
+    snap = _resolve_month_snapshot(db, cutoff[:7])
+    receipt = build_action_receipt(
+        action,
+        plan,
+        rows,
+        adjs,
+        cutoff,
+        target_tx=target_tx,
+        target_tx_items=target_tx_items,
+        target_adjustment=target_adjustment,
+        plan_revision=envelope["revision"],
+        month_plan_snapshot=snap,
+        snapshot_resolver=lambda m: _resolve_month_snapshot(db, m),
+        idempotent_replay=idempotent_replay,
+        changed_fields=changed_fields,
+    )
+    out = {"action": action, **payload_fields, "idempotent_replay": idempotent_replay, "receipt": receipt}
+    out["summary_text"] = render_receipt(out, mode=receipt_mode)
+    return out
+
+
+def execute(action, params, db_path=None):
+    """Run one version-1 operation. Success returns JSON data; errors raise exceptions."""
+    if db_path is None:
+        db_path = resolve_default_db()
+    if action not in OPERATIONS or not isinstance(params, dict):
+        raise ValueError("unknown operation or invalid arguments")
+    schema = OPERATIONS[action]["inputSchema"]
+    missing = set(schema["required"]) - params.keys()
+    extra = params.keys() - schema["properties"].keys()
+    if missing or extra:
+        raise ValueError(f"invalid fields; missing={sorted(missing)}, unknown={sorted(extra)}")
+    if action == "describe":
+        return {"api_version": API_VERSION, "currency": "CNY", "amount_unit": "fen (1 yuan = 100 fen)",
+                "dates": "Local civil dates. Actuals are included through as_of, inclusive.",
+                "operations": OPERATIONS}
+    for name in ("as_of", "start", "end", "month", "output", "effective_month", "category", "keyword", "kind", "order"):
+        if name in params and not isinstance(params[name], str):
+            raise ValueError(f"{name} must be a string")
+    if "include_text" in params and not isinstance(params["include_text"], bool):
+        raise ValueError("include_text must be a boolean")
+    if action == "status":
+        detail = params.get("detail", "compact")
+        if detail not in ("compact", "detailed"):
+            raise ValueError("detail must be compact or detailed")
+        recent_limit = params.get("recent_limit", 5)
+        if type(recent_limit) is not int or not 0 <= recent_limit <= 50:
+            raise ValueError("recent_limit must be an integer between 0 and 50")
+        cutoff = params.get("as_of", date.today().isoformat())
+        dest = Path(db_path).expanduser().resolve()
+        if not dest.is_file():
+            st = uninitialized_status(cutoff, db_path=dest)
+            st["summary_text"] = render_status(st, mode=detail)
+            return st
+        with closing(open_db(dest, write=False)) as db:
+            db.execute("BEGIN")
+            envelope = get_plan(db)
+            plan = envelope["plan"]
+            if plan is None:
+                st = uninitialized_status(cutoff, db_path=dest)
+                st["summary_text"] = render_status(st, mode=detail)
+                return st
+            rows = list_transactions(db)
+            adjs = list_adjustments(db)
+            snap = _resolve_month_snapshot(db, cutoff[:7])
+            st = ledger_status(
+                plan,
+                rows,
+                cutoff,
+                adjustments=adjs,
+                month_plan_snapshot=snap,
+                plan_revision=envelope["revision"],
+                recent_limit=recent_limit,
+            )
+            st["summary_text"] = render_status(st, mode=detail)
+            return st
+
+    if action == "set_plan":
+        validate_plan(params["plan"])
+        revision = params["expected_revision"]
+        if type(revision) is not int or revision < 0:
+            raise ValueError("expected_revision must be a nonnegative integer")
+        if "effective_month" in params:
+            validate_month(params["effective_month"], "effective_month")
+    if action == "patch_plan":
+        revision = params["expected_revision"]
+        if type(revision) is not int or revision < 1:
+            raise ValueError("expected_revision must be a positive integer")
+        if "effective_month" in params:
+            validate_month(params["effective_month"], "effective_month")
+    if action == "record":
+        validate_transaction(params["transaction"])
+    if action == "delete":
+        validate_transaction(params["expected_original"])
+    if action == "reconcile":
+        validate_adjustment(params["adjustment"])
+    if action == "delete_adjustment":
+        validate_adjustment_record(params["expected_original"])
+    if action == "import_backup":
+        if "replace" in params and not isinstance(params["replace"], bool):
+            raise ValueError("replace must be a boolean")
+        validate_bundle(params["bundle"])
+
+    default_rmode = "compact" if action == "record_batch" else "none"
+    receipt_mode = _validate_receipt_mode(params.get("receipt_mode"), default=default_rmode)
+    as_of_arg = params.get("as_of")
+
+    write = not OPERATIONS[action]["readOnly"]
+    can_create = (action == "set_plan" and params["expected_revision"] == 0) or action == "import_backup"
+    if write and not Path(db_path).expanduser().is_file() and not can_create:
+        raise ValueError("ledger not found; initialize a plan with expected_revision 0 first")
+    with closing(open_db(db_path, write=write)) as db:
+        if action == "set_plan":
+            saved = put_plan(db, params["plan"], params["expected_revision"],
+                             effective_month=params.get("effective_month"))
+            if receipt_mode == "none":
+                return saved
+            return _build_receipt_envelope(
+                db,
+                "set_plan",
+                {"revision": saved["revision"], "plan": saved["plan"]},
+                receipt_mode,
+                as_of=as_of_arg,
+                fallback_min_date=saved["plan"]["opening_date"],
+            )
+        if action == "patch_plan":
+            saved = patch_plan(db, params["patch"], params["expected_revision"],
+                               effective_month=params.get("effective_month"))
+            if receipt_mode == "none":
+                return saved
+            return _build_receipt_envelope(
+                db,
+                "patch_plan",
+                {"revision": saved["revision"], "plan": saved["plan"], "changed_fields": saved["changed_fields"]},
+                receipt_mode,
+                as_of=as_of_arg,
+                fallback_min_date=saved["plan"]["opening_date"],
+                changed_fields=saved["changed_fields"],
+            )
+        if action == "record":
+            tx, replay = put_transaction_with_meta(db, params["transaction"])
+            if receipt_mode == "none":
+                return tx
+            return _build_receipt_envelope(
+                db,
+                "record",
+                {"transaction": tx},
+                receipt_mode,
+                as_of=as_of_arg,
+                fallback_min_date=tx["date"],
+                target_tx=tx,
+                idempotent_replay=replay,
+            )
+        if action == "record_batch":
+            items = put_transactions_batch(db, params["transactions"])
+            if receipt_mode == "none":
+                return {"items": items, "count": len(items)}
+            latest_date = max(it["transaction"]["date"] for it in items)
+            all_replayed = all(it["idempotent_replay"] for it in items)
+            return _build_receipt_envelope(
+                db,
+                "record_batch",
+                {"items": items, "count": len(items)},
+                receipt_mode,
+                as_of=as_of_arg,
+                fallback_min_date=latest_date,
+                target_tx_items=items,
+                idempotent_replay=all_replayed,
+            )
+        if action == "correct":
+            tx = replace_transaction(db, params["replacement"], params["expected_original"])
+            if receipt_mode == "none":
+                return tx
+            return _build_receipt_envelope(
+                db,
+                "correct",
+                {"transaction": tx},
+                receipt_mode,
+                as_of=as_of_arg,
+                fallback_min_date=tx["date"],
+                target_tx=tx,
+            )
+        if action == "delete":
+            deleted = delete_transaction(db, params["expected_original"])
+            if receipt_mode == "none":
+                return deleted
+            return _build_receipt_envelope(
+                db,
+                "delete",
+                {"deleted": deleted},
+                receipt_mode,
+                as_of=as_of_arg,
+                fallback_min_date=deleted["date"],
+                target_tx=deleted,
+            )
+        if action == "reconcile":
+            adj, replay = reconcile_balance_with_meta(db, params["adjustment"])
+            if receipt_mode == "none":
+                return adj
+            return _build_receipt_envelope(
+                db,
+                "reconcile",
+                {"adjustment": adj},
+                receipt_mode,
+                as_of=as_of_arg,
+                fallback_min_date=adj["date"],
+                target_adjustment=adj,
+                idempotent_replay=replay,
+            )
+        if action == "delete_adjustment":
+            deleted = delete_adjustment(db, params["expected_original"])
+            if receipt_mode == "none":
+                return deleted
+            return _build_receipt_envelope(
+                db,
+                "delete_adjustment",
+                {"deleted": deleted},
+                receipt_mode,
+                as_of=as_of_arg,
+                fallback_min_date=deleted["date"],
+                target_adjustment=deleted,
+            )
+        if action == "import_backup":
+            return import_bundle(db, params["bundle"], replace=params.get("replace", False))
+
+        db.execute("BEGIN")
+        envelope = get_plan(db)
+        if action == "plan":
+            return envelope
+        if action == "export_backup":
+            return export_bundle(db)
+        plan = envelope["plan"]
+        if plan is None:
+            raise ValueError("no plan has been initialized")
+        if action == "entries":
+            return list_transactions(
+                db,
+                params.get("start"),
+                params.get("end"),
+                kind=params.get("kind"),
+                category=params.get("category"),
+                keyword=params.get("keyword"),
+                limit=params.get("limit"),
+                order=params.get("order", "asc"),
+            )
+        if action == "adjustments":
+            return list_adjustments(db, params.get("start"), params.get("end"))
+
+        cutoff = params.get("as_of", date.today().isoformat())
+        rows = list_transactions(db, end=cutoff)
+        adjs = list_adjustments(db, end=cutoff)
+        if action == "simulate":
+            sim = simulate(
+                plan,
+                rows,
+                cutoff,
+                params["price_cents"],
+                params.get("monthly_extra_cents", params["price_cents"]),
+                params.get("horizon_months", 12),
+                adjustments=adjs,
+                annual_return_percent=params.get("annual_return_percent"),
+                include_daily_budget=params.get("include_daily_budget", False),
+                goal_deadline_month=params.get("goal_deadline_month"),
+            )
+            if params.get("include_text"):
+                sim["summary_text"] = render_simulate(sim)
+            return sim
+        target_month = params.get("month", cutoff[:7])
+        snap = _resolve_month_snapshot(db, target_month)
+        report = monthly_report(plan, rows, target_month, cutoff, adjustments=adjs, month_plan_snapshot=snap)
+        report["plan_revision"] = envelope["revision"]
+        if action == "report":
+            if params.get("include_text"):
+                report["summary_text"] = render_report(report)
+            return report
+        # The report can concern an older month; the simulator starts from today's chosen cutoff.
+        basis = monthly_report(plan, rows, cutoff[:7], cutoff, adjustments=adjs)["actual"]
+        if basis["closing_balance_cents"] is None:
+            raise ValueError("cannot render a balance before the ledger opening date")
+        month_entries = [r for r in rows if r["date"].startswith(target_month)]
+        month_adjustments = [a for a in adjs if a["date"].startswith(target_month)]
+        snapshot = {
+            "plan": plan,
+            "as_of": cutoff,
+            "balance_cents": basis["closing_balance_cents"],
+            "actual_report": report,
+            "entries": month_entries,
+            "adjustments": month_adjustments,
+        }
+    return write_view(params["output"], snapshot)
+
+
+def read_json(path):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON field: {key}")
+            result[key] = value
+        return result
+    if path == "-":
+        return json.load(sys.stdin, object_pairs_hook=unique)
+    with open(path, encoding="utf-8") as stream:
+        return json.load(stream, object_pairs_hook=unique)
+
+
+def cli(argv=None):
+    parser = argparse.ArgumentParser(description="有余本地 AI 账本 · 金额以分表示")
+    parser.add_argument("--db", type=Path, default=None, help="SQLite ledger path (defaults to $YOUYU_DB or .youyu/ledger.sqlite3)")
+    parser.add_argument("--format", dest="output_format", choices=("json", "text"), default="json",
+                        help="Output format: json (default) or human-readable text")
+    commands = parser.add_subparsers(dest="command", required=True)
+    receipt_ops = ("set_plan", "patch_plan", "record", "record_batch", "correct", "delete", "reconcile", "delete_adjustment")
+    for name, info in OPERATIONS.items():
+        cmd = commands.add_parser(name.replace("_", "-"), help=info["description"])
+        if name in ("set_plan", "patch_plan", "record", "record_batch", "correct", "delete", "reconcile", "delete_adjustment", "import_backup"):
+            cmd.add_argument("--input", default="-", help="JSON file, or - for stdin")
+        if name in ("set_plan", "patch_plan"):
+            cmd.add_argument("--expected-revision", type=int, required=True)
+            cmd.add_argument("--effective-month")
+        if name in receipt_ops:
+            cmd.add_argument("--receipt-mode", choices=("none", "compact", "detailed"))
+            cmd.add_argument("--as-of")
+        if name == "status":
+            cmd.add_argument("--as-of")
+            cmd.add_argument("--detail", choices=("compact", "detailed"))
+            cmd.add_argument("--recent-limit", type=int)
+        if name == "import_backup":
+            cmd.add_argument("--replace", action="store_true", help="Confirm overwriting an existing ledger")
+        if name in ("entries", "adjustments"):
+            cmd.add_argument("--start")
+            cmd.add_argument("--end")
+        if name == "entries":
+            cmd.add_argument("--kind", choices=("income", "expense"))
+            cmd.add_argument("--category")
+            cmd.add_argument("--keyword")
+            cmd.add_argument("--limit", type=int)
+            cmd.add_argument("--order", choices=("asc", "desc"))
+        if name in ("simulate", "report", "view"):
+            cmd.add_argument("--as-of")
+        if name in ("report", "view"):
+            cmd.add_argument("--month")
+        if name in ("report", "simulate"):
+            cmd.add_argument("--include-text", action="store_true")
+        if name == "view":
+            cmd.add_argument("--output", required=True)
+        if name == "simulate":
+            cmd.add_argument("--price-cents", required=True, type=int)
+            cmd.add_argument("--monthly-extra-cents", type=int)
+            cmd.add_argument("--horizon-months", type=int)
+            cmd.add_argument("--annual-return-percent", type=float)
+            cmd.add_argument("--include-daily-budget", action="store_true")
+            cmd.add_argument("--goal-deadline-month")
+
+    serve_cmd = commands.add_parser("serve", help="Start local-only web UI synced with the SQLite ledger.")
+    serve_cmd.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    serve_cmd.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
+
+    args = vars(parser.parse_args(argv))
+    command = args.pop("command")
+    output_format = args.pop("output_format")
+    db = args.pop("db") or resolve_default_db()
+    if command == "serve":
+        from youyu_web import serve_http
+        serve_http(db, host=args["host"], port=args["port"])
+        return 0
+
+    action = command.replace("-", "_")
+    params = {key: value for key, value in args.items() if value is not None}
+    if action == "simulate" and not params.get("include_daily_budget"):
+        params.pop("include_daily_budget", None)
+    if action in ("report", "simulate") and not params.get("include_text"):
+        params.pop("include_text", None)
+    if action == "import_backup" and not params.get("replace"):
+        params.pop("replace", None)
+
+    if output_format == "text":
+        if action in ("report", "simulate"):
+            params["include_text"] = True
+        elif action in receipt_ops and "receipt_mode" not in params:
+            params["receipt_mode"] = "compact"
+
+    try:
+        if "input" in params:
+            payload = read_json(params.pop("input"))
+            if action == "correct":
+                if not isinstance(payload, dict):
+                    raise ValueError("correct input must be a JSON object")
+                params.update(payload)
+            elif action in ("delete", "delete_adjustment"):
+                if isinstance(payload, dict) and "expected_original" in payload:
+                    params.update(payload)
+                else:
+                    params["expected_original"] = payload
+            elif action == "reconcile":
+                params["adjustment"] = payload
+            elif action == "import_backup":
+                params["bundle"] = payload
+            elif action == "patch_plan":
+                params["patch"] = payload
+            elif action == "record_batch":
+                params["transactions"] = payload["transactions"] if isinstance(payload, dict) and "transactions" in payload else payload
+            else:
+                params["plan" if action == "set_plan" else "transaction"] = payload
+        result = execute(action, params, db)
+        message = {"api_version": API_VERSION, "ok": True, "result": result}
+    except (ValueError, OSError, sqlite3.Error, OverflowError) as exc:
+        message = {"api_version": API_VERSION, "ok": False, "error": str(exc)}
+
+    if output_format == "text":
+        if message["ok"]:
+            res = message["result"]
+            if isinstance(res, dict) and isinstance(res.get("summary_text"), str):
+                print(res["summary_text"])
+            elif action == "entries":
+                print(render_entries(res))
+            elif action == "adjustments":
+                print(render_adjustments(res))
+            elif action == "plan":
+                print(render_plan(res))
+            else:
+                print(json.dumps(res, ensure_ascii=False, allow_nan=False, indent=2))
+            return 0
+        print(f"错误：{message['error']}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(message, ensure_ascii=False, allow_nan=False))
+    return 0 if message["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
