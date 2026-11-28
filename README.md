@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/Dependencies-Zero-087c65" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL">
-  <img src="https://img.shields.io/badge/MCP-16%20Tools-7c5cbf" alt="MCP 16 Tools">
+  <img src="https://img.shields.io/badge/MCP-17%20Tools-7c5cbf" alt="MCP 17 Tools">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a>
 </p>
 
@@ -49,7 +49,7 @@
 | 模式 | 启动方式 | 数据存储 | 适用场景 |
 |---|---|---|---|
 | **AI 托管 / 终端纯文字** | `youyu_mcp.py`（MCP）或 `youyu.py --format text` | 本机 SQLite（WAL） | Hermes Agent 聊天记账、查预算、买前文字试算、日常复盘 |
-| **本机实时网页账本** | `python3 youyu.py serve`（`127.0.0.1:8765`） | 与 AI 共享同一 SQLite | 需要可视化曲线、6 大交互视图、逐项调计划并与 AI 实时同步 |
+| **本机实时网页账本（按需省资源）** | `youyu.py web start` / MCP `web_ui` / `youyu.py serve` | 与 AI 共享同一 SQLite | 平时关闭零占用，收到命令后按需启动并绘制 6 大交互视图，支持闲置自动关闭或一键关闭 |
 | **纯静态单文件 / 快照** | 双击 [work/purchase-impact.html](work/purchase-impact.html) 或 `youyu.py view` | 浏览器 `localStorage` / 只读快照 | 无 Python 环境离线试算、手机浏览、归档月度交互报告 |
 
 ---
@@ -102,7 +102,7 @@
 ```mermaid
 flowchart LR
     CLI["终端 CLI<br/>youyu.py --format text|json"] --> CORE["统一入口 & JSON Schema<br/>youyu.py :: execute()"]
-    MCP["MCP stdio 服务端<br/>youyu_mcp.py (16 Tools)"] --> CORE
+    MCP["MCP stdio 服务端<br/>youyu_mcp.py (17 Tools)"] --> CORE
     HERMES["Hermes Agent<br/>skills/youyu-ledger/SKILL.md"] -.-> MCP
     WEB["本机实时 Web 服务<br/>youyu_web.py (127.0.0.1)"] --> CORE
     UI["单文件响应式前端<br/>work/purchase-impact.html"] <--> WEB
@@ -127,12 +127,23 @@ cd Kanade_Bank
 python3 -m unittest discover -v
 ```
 
-### 方式 1：启动本机实时网页账本（与 AI / CLI 实时同步）
+### 方式 1：按需启停本机实时网页账本（省资源模式，与 AI / CLI 实时同步）
+
+平时无需常驻 Web 服务，SQLite 账本与 MCP/CLI 在后台独立运行；需要看图表时再按需启动，看完可手动关闭或闲置自动关闭：
 
 ```sh
-python3 youyu.py serve
-# 浏览器打开 http://127.0.0.1:8765/（仅监听本机，附带 Host/Origin 校验）
+# 按需在后台启动 Web UI（默认闲置 900 秒自动关闭省资源，--open 自动打开浏览器）
+python3 youyu.py --format text web start --port 8765 --idle-timeout 900 --open
+
+# 查看状态 / 随时手动关闭 Web UI（不影响后台 SQLite 账本）
+python3 youyu.py --format text web status
+python3 youyu.py --format text web stop
+
+# 如需在前台直接运行，也支持：
+python3 youyu.py serve --port 8765 --idle-timeout 900
 ```
+
+> 在 MCP / Hermes Agent 中同样支持 `YOUYU_WEB_UI=on-demand|disabled|eager`（或 `youyu_mcp.py --web-ui on-demand`）策略：默认 `on-demand` 平时不启动网页，聊天里说“打开网页看图表”才会触发 `web_ui(action="start")`，说“关闭网页”或闲置超时后自动释放资源。
 
 ### 方式 2：零依赖纯静态体验
 
@@ -167,7 +178,7 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --db "$HOME/Document
 ---
 
 <details>
-<summary><strong>展开查看全部 18 个操作（16 个 MCP / Web 工具 + describe / view）</strong></summary>
+<summary><strong>展开查看全部 19 个操作（16 个账本 MCP/Web 工具 + web_ui + describe / view）</strong></summary>
 
 | 操作 | 类型 | MCP / Web | 说明 |
 |---|---|---|---|
@@ -189,6 +200,7 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --db "$HOME/Document
 | `import_backup` | 写入 | 是 | 预校验并原子恢复备份（覆盖需显式传 `replace: true`） |
 | `describe` | 只读 | CLI/API | 输出完整 JSON Schema 与参数规范 |
 | `view` | 只读 | CLI/API | 导出独立离线交互式 HTML 月度快照报告 |
+| `web_ui` | 生命周期 | MCP / CLI (`web`) | 按需启停本地 Web UI（`start` / `status` / `stop`），支持闲置自动关闭，不影响后台 SQLite 账本 |
 
 </details>
 

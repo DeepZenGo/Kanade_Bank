@@ -552,3 +552,68 @@ def render_plan(envelope):
         fids = "、".join(rem["fixed_expense_ids"]) or "无"
         lines.append(f"· 首月剩余余量：待到账收入 {inc_s}｜待付固定 [{fids}]｜剩余日常预算 {db_s}")
     return "\n".join(lines)
+
+
+def _format_duration_cn(seconds):
+    if seconds is None:
+        return "常驻（手动关闭）"
+    secs = max(0, int(round(seconds)))
+    if secs == 0:
+        return "常驻（手动关闭）"
+    mins, rem = divmod(secs, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0 and mins == 0 and rem == 0:
+        return f"{hours} 小时"
+    if hours > 0:
+        return f"{hours} 小时 {mins} 分"
+    if mins > 0 and rem == 0:
+        return f"{mins} 分钟"
+    if mins > 0:
+        return f"{mins} 分 {rem} 秒"
+    return f"{rem} 秒"
+
+
+def render_web_ui_status(info):
+    """Render on-demand Web UI lifecycle status in concise Chinese."""
+    mode_labels = {
+        "on-demand": "按需启动（平时关闭省资源）",
+        "disabled": "已禁用（纯数据库/文字模式）",
+        "eager": "随服务常驻",
+    }
+    mode = info.get("web_ui_mode") or info.get("mode") or "on-demand"
+    mode_label = mode_labels.get(mode, mode)
+    db_state = "SQLite 账本已在后台就绪" if info.get("database_ready") else "SQLite 账本待初始化（未建库）"
+
+    if info.get("running"):
+        header = "【有余 Web UI · 已在运行】" if info.get("already_running") else "【有余 Web UI · 运行中】"
+        timeout = info.get("idle_timeout_seconds") or 0
+        if timeout > 0:
+            rem = info.get("idle_remaining_seconds")
+            rem_part = f"（当前剩余约 {_format_duration_cn(rem)}）" if rem is not None else ""
+            idle_line = f"· 省资源策略：闲置 {_format_duration_cn(timeout)} 自动关闭{rem_part}"
+        else:
+            idle_line = "· 省资源策略：常驻运行，可随时命令关闭（web stop / web_ui stop）"
+        lines = [
+            header,
+            f"· 访问地址：{info['url']}",
+            f"· 运行模式：{mode_label}｜PID：{info.get('pid')}",
+            idle_line,
+            f"· 后台数据库：{db_state}（{info.get('db_path', '')}）",
+        ]
+        if info.get("opened_browser"):
+            lines.append("· 已尝试在系统默认浏览器中打开页面。")
+        return "\n".join(lines)
+
+    if info.get("stopped"):
+        return "\n".join([
+            "【有余 Web UI · 已关闭】",
+            "· 已释放本地网页服务与端口以节省资源。",
+            f"· 后台数据库：{db_state}（{info.get('db_path', '')}），记账与查询不受影响。",
+        ])
+
+    return "\n".join([
+        "【有余 Web UI · 未启动（省资源状态）】",
+        f"· 当前策略：{mode_label}",
+        f"· 后台数据库：{db_state}（{info.get('db_path', '')}）",
+        "· 如需查看图表，可发指令“打开网页”或运行 `python3 youyu.py web start` 按需启动。",
+    ])

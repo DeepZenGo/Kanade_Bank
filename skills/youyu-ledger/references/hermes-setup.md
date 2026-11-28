@@ -33,6 +33,9 @@ mcp_servers:
     args:
       - "/path/to/Kanade_Bank/youyu_mcp.py"
     env:
+      # 默认 on-demand：平时不启动 Web UI 省资源，仅在收到“打开网页”指令时按需启动并在闲置后自动关闭
+      # 也可设为 disabled（彻底禁用网页）或 eager（随 MCP 常驻）
+      YOUYU_WEB_UI: "on-demand"
       # 可选：将真实账本放到仓库外部目录，避免 git clean 误删且方便独立备份
       YOUYU_DB: "/path/to/your/youyu/ledger.sqlite3"
     enabled: true
@@ -51,9 +54,11 @@ mcp_servers:
    - “看看我的有余账本状态” → 首次未建账时会自动引导你 1 分钟建账；
    - “刚买杯瑞幸 18” → 自动记账并返回标准回执卡片；
    - “如果买一台 5999 的电脑，对攒钱目标影响多大？” → 返回买前试算对比表和文字走势节点。
-3. 哪天想看图形化曲线，在部署机随时运行：
+3. 平时 Web UI 默认处于关闭状态（零 HTTP 进程与绘制开销，SQLite 账本持续在后台运行）。哪天想看图形化曲线，可以直接在聊天里说“打开网页看图表”（触发 MCP `web_ui(action="start")`，默认闲置 15 分钟自动关闭），或在部署机终端运行：
    ```sh
-   python3 youyu.py serve --port 8765
+   python3 youyu.py --format text web start --port 8765 --idle-timeout 900 --open
+   # 看完可随时手动关闭省资源（或等待闲置自动关闭，不影响后台数据库）：
+   python3 youyu.py --format text web stop
    ```
    网页与 Hermes 读写同一份 SQLite（已启用 WAL 并发模式），数据实时同步。
 

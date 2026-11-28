@@ -402,9 +402,11 @@
     <p data-ai-scope></p>
     <div class="yu-ai-inline-actions" data-live-init-bar hidden>
       <button type="button" class="yu-btn-primary" data-live-init-btn>用当前计划初始化本机正式账本</button>
+      <button type="button" class="yu-btn-secondary" data-live-stop-btn hidden>关闭网页省资源</button>
     </div>
     <div class="yu-ai-inline-actions" data-live-refresh-bar hidden>
       <button type="button" class="yu-btn-secondary" data-live-refresh-btn>刷新本机账本</button>
+      <button type="button" class="yu-btn-secondary" data-live-stop-btn hidden>关闭网页省资源</button>
     </div>
   </section>
   <style>
@@ -2464,6 +2466,10 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
   // Mode detection: snapshot (#youyu-ai-view) vs live SQLite (#youyu-live-config) vs standalone browser
   const embedded = document.getElementById("youyu-ai-view");
   const liveCfg = document.getElementById("youyu-live-config");
+  let liveConfig = null;
+  if (liveCfg) {
+    try {liveConfig = JSON.parse(liveCfg.textContent || "{}");} catch {liveConfig = {live: true};}
+  }
   const isLiveServer = !!liveCfg;
   let ledgerView = null;
   let liveState = null;
@@ -3493,10 +3499,16 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     field("plan-label").textContent = "调整账本计划";
     field("live-init-bar").hidden = liveState.initialized;
     field("live-refresh-bar").hidden = !liveState.initialized;
+    const canStopLive = Boolean(liveConfig && typeof liveConfig.shutdown_token === "string" && liveConfig.shutdown_token);
+    all("live-stop-btn").forEach(btn => {btn.hidden = !canStopLive;});
+    const idleSecs = Number(liveConfig?.idle_timeout_seconds || 0);
+    const idleNote = idleSecs > 0
+      ? "当前为按需省资源模式（闲置约 " + (idleSecs >= 60 ? Math.round(idleSecs / 60) + " 分钟" : Math.round(idleSecs) + " 秒") + "后自动关闭网页，后台 SQLite 数据库不受影响）。"
+      : "";
     if (!liveState.initialized) {
       field("ai-cutoff").textContent = "尚未初始化本机账本（" + liveState.db_path + "）。可调整页面计划后点击下方按钮建账，或从下方导入备份。";
       field("ai-actuals").textContent = "";
-      field("ai-scope").textContent = "";
+      field("ai-scope").textContent = idleNote;
       render();
       return;
     }
@@ -3528,7 +3540,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
         ? report.month + " 已记收支（" + c.first_day + " 至 " + c.last_day + "，共 " + c.entry_count + " 笔）：收入 ¥" + format(a.income_cents) + "，支出 ¥" + format(a.expense_cents) + "，净结余 " + signedYuan(a.net_savings_cents) + "。"
         : report.month + " 暂无已记流水。";
     }
-    field("ai-scope").textContent = "在网页修改计划、记账或核对余额都会立即写入 SQLite，与命令行和 AI MCP 实时同步。";
+    field("ai-scope").textContent = "在网页修改计划、记账或核对余额都会立即写入 SQLite，与命令行和 AI MCP 实时同步。" + (idleNote ? " " + idleNote : "");
     render();
   }
 
@@ -4125,6 +4137,25 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       field("balance-status").textContent = "刷新失败：" + err.message;
     }
   });
+  all("live-stop-btn").forEach(btn => btn.addEventListener("click", async () => {
+    if (!isLiveServer || !liveConfig?.shutdown_token) return;
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/shutdown", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({token: liveConfig.shutdown_token})
+      });
+      const body = await res.json();
+      if (!body.ok) throw new Error(body.error || "关闭失败");
+      field("ai-scope").textContent = "本地 Web UI 已关闭以节省资源；后台 SQLite 账本与 AI 服务继续运行，随时可发命令再次启动。";
+      field("balance-status").textContent = "本地 Web UI 已关闭（SQLite 账本保持运行）。";
+      all("live-stop-btn").forEach(b => {b.hidden = true;});
+    } catch (err) {
+      btn.disabled = false;
+      field("balance-status").textContent = "关闭 Web UI 失败：" + err.message;
+    }
+  }));
 
   // Export opening plan JSON, full backup export/import, reset demo & clear all
   function downloadJson(filename, obj) {

@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/Dependencies-Zero-087c65" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL">
-  <img src="https://img.shields.io/badge/MCP-16%20Tools-7c5cbf" alt="MCP 16 Tools">
+  <img src="https://img.shields.io/badge/MCP-17%20Tools-7c5cbf" alt="MCP 17 Tools">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a>
 </p>
 
@@ -49,7 +49,7 @@
 | モード | 起動方法 | データ保存先 | おすすめ用途 |
 |---|---|---|---|
 | **AI 連携 / テキスト CLI** | `youyu_mcp.py`（MCP）または `youyu.py --format text` | ローカル SQLite（WAL） | Hermes Agent での日常記帳、予算確認、テキストでの購入前試算 |
-| **ローカル Web リアルタイム版** | `python3 youyu.py serve`（`127.0.0.1:8765`） | AI と同一の SQLite | 6 つのインタラクティブ画面、推移グラフ確認、AI とのリアルタイム同期 |
+| **ローカル Web リアルタイム版（オンデマンド省資源）** | `youyu.py web start` / MCP `web_ui` / `youyu.py serve` | AI と同一の SQLite | 平時は停止して省資源、コマンド時のみ起動・描画しアイドル自動終了に対応 |
 | **単一 HTML / スナップショット** | [work/purchase-impact.html](work/purchase-impact.html) を直接開く / `youyu.py view` | ブラウザ `localStorage` / 読取専用 HTML | Python なしのオフライン試算、スマホ閲覧、月次レポートの保存 |
 
 ---
@@ -102,7 +102,7 @@
 ```mermaid
 flowchart LR
     CLI["CLI<br/>youyu.py --format text|json"] --> CORE["統一 API & JSON Schema<br/>youyu.py :: execute()"]
-    MCP["MCP stdio サーバー<br/>youyu_mcp.py (16 Tools)"] --> CORE
+    MCP["MCP stdio サーバー<br/>youyu_mcp.py (17 Tools)"] --> CORE
     HERMES["Hermes Agent<br/>skills/youyu-ledger/SKILL.md"] -.-> MCP
     WEB["ローカル HTTP サーバー<br/>youyu_web.py (127.0.0.1)"] --> CORE
     UI["単一 HTML Web UI<br/>work/purchase-impact.html"] <--> WEB
@@ -127,12 +127,23 @@ cd Kanade_Bank
 python3 -m unittest discover -v
 ```
 
-### 方法 1：ローカル Web リアルタイム家計簿を起動（AI / CLI と同期）
+### 方法 1：オンデマンド省資源ローカル Web 家計簿（AI / CLI と同期）
+
+平時は Web UI を起動せずリソースを節約し、SQLite 家計簿と MCP/CLI のみをバックグラウンドで稼働させます。グラフを見たい時だけコマンドで起動し、見終わったら手動停止またはアイドル自動停止できます：
 
 ```sh
-python3 youyu.py serve
-# ブラウザで http://127.0.0.1:8765/ を開く（localhost 限定・Host/Origin 保護付き）
+# オンデマンドでバックグラウンド起動（デフォルト 900 秒無操作で自動停止、--open でブラウザを開く）
+python3 youyu.py --format text web start --port 8765 --idle-timeout 900 --open
+
+# 状態確認・いつでも手動停止（バックグラウンドの SQLite DB には影響しません）
+python3 youyu.py --format text web status
+python3 youyu.py --format text web stop
+
+# フォアグラウンド起動もアイドル自動停止に対応：
+python3 youyu.py serve --port 8765 --idle-timeout 900
 ```
+
+> MCP（`youyu_mcp.py`）でも `--web-ui on-demand|disabled|eager` または `YOUYU_WEB_UI=on-demand`（デフォルト）を選択可能。`on-demand` では起動時に Web UI を立ち上げず、`web_ui` ツール（`start` / `status` / `stop`）で必要な時だけ起動・描画・終了できます。
 
 ### 方法 2：Python 不要の単一 HTML モード
 

@@ -18,6 +18,10 @@ triggers:
   - "对账"
   - "撤回上一笔"
   - "改一下计划"
+  - "打开网页"
+  - "启动网页"
+  - "关闭网页"
+  - "看图表"
 metadata:
   author: youyu
   version: "1.0.0"
@@ -30,7 +34,7 @@ metadata:
 
 ## 一、工具入口与总原则
 
-- **优先使用已配置的 MCP 工具**（`status`、`plan`、`set_plan`、`patch_plan`、`record`、`record_batch`、`correct`、`delete`、`reconcile`、`delete_adjustment`、`entries`、`adjustments`、`report`、`simulate`、`export_backup`、`import_backup`）。
+- **优先使用已配置的 MCP 工具**（`status`、`plan`、`set_plan`、`patch_plan`、`record`、`record_batch`、`correct`、`delete`、`reconcile`、`delete_adjustment`、`entries`、`adjustments`、`report`、`simulate`、`export_backup`、`import_backup`、`web_ui`）。
 - 若未挂载 MCP，可在项目目录调用 CLI：`python3 youyu.py --format json ...`（人类终端直看可用 `--format text`）。
 - **六条硬性铁律**：
   1. **金额单位**：工具参数一律使用**人民币整数分**（`元 × 100`，例如 `28.5` 元传 `2850`）；向用户展示时一律换算为元，且**严禁自行心算统计数字**——余额、今日已花、本月累计、日均预算、目标进度、试算结果必须直接采信工具返回的数据与 `summary_text`。
@@ -54,6 +58,7 @@ metadata:
 | 局部修改计划（如“房租涨到 3500”“下月加 1 万年终奖”“日常预算改 2500”） | 先调 `plan()` 获取当前 `revision` 和现有项 ID，再调 `patch_plan(expected_revision=..., patch=..., effective_month=..., receipt_mode="compact")`。若修改从新月份生效，传 `effective_month` 保留历史月度快照。 |
 | 核对真实银行卡余额（如“卡里实际剩 41850”/“撤销刚才那笔对账”） | 调 `reconcile(adjustment={id, date, actual_balance_cents, note}, receipt_mode="compact")`，提醒用户差额不计入收支；若对账输错，先调 `adjustments()` 核对原记录，确认后调 `delete_adjustment(expected_original=..., receipt_mode="compact")`。 |
 | 备份与恢复 | 导出调 `export_backup()`；恢复先校验并在覆盖已有账本前明确征求确认，再调 `import_backup(bundle=..., replace=true)`。 |
+| 按需启停本地 Web UI（如“打开网页看图表”“网页开着吗”“关闭网页省资源”） | 平时 Web UI 默认关闭（仅后台 SQLite + MCP 运行）；用户明确需要可视化界面时调 `web_ui(action="start", open_browser=true)`（可传 `idle_timeout_seconds`，默认 900 秒闲置自动关闭），查状态调 `web_ui(action="status")`，看完可调 `web_ui(action="stop")` 立即释放资源。 |
 
 ## 三、分类与特殊记账约定
 

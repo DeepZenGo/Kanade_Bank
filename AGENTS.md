@@ -14,7 +14,7 @@
 | 核对真实银行卡余额，修正或撤销账面差额 | `reconcile`、`adjustments`、`delete_adjustment` | 提供稳定 ID、日期和核对后的 `actual_balance_cents`，系统自动记录可追溯差额，不计入收入或支出；误录可用 `delete_adjustment` 按原记录撤销；均支持 `receipt_mode`。 |
 | 看这个月钱花在哪、攒了多少、日常预算还剩多少 | `report` | 传查询月份和截止日，可传 `include_text: true` 同时返回标准化中文月报 `summary_text`。有两个可比完整月份的已记数据时会返回环比。 |
 | 想买一样东西、试几档储蓄、看目标截止倒推或收益对比 | `simulate` | 读当前账面余额，按未来完整月（1–120 个月）计算三方案对比、目标截止月倒推和独立年化收益情景；传 `include_text: true` 返回带关键节点走势表的文字版结论（替代网页曲线）。 |
-| 想看带图表的报告或实时网页版 | 命令行 `view` / `serve` | `view` 生成静态本地 HTML 快照（交互仅试算）；`serve` 启动仅监听 `127.0.0.1` 的本机网页服务，与 SQLite（WAL 模式）实时同步。 |
+| 想看带图表的报告或按需启停本地网页 | `web_ui`（MCP）/ `web` / `view` / `serve` | 平时不启动网页以节省资源，SQLite 账本在后台正常运行；需要图表时用 MCP `web_ui(action="start")` 或 `youyu.py web start` 按需启动（默认闲置 900 秒自动关闭），随时 `web_ui(action="stop")` 或 `youyu.py web stop` 关闭；也可用 `view` 生成静态快照或 `serve` 前台运行。可通过 `--web-ui on-demand\|disabled\|eager` 或 `YOUYU_WEB_UI` 控制策略。 |
 | 备份或恢复整份账本 | `export_backup`、`import_backup` | 导出或校验恢复 `youyu-ledger-backup` JSON；覆盖已有账本需显式传 `replace: true`。 |
 
 金额字段以人民币分为单位。例如用户说 200 元，给接口传 `20000`，向用户呈现时再换回元。日期采用自然日。工资计划填写税后到手金额，`monthly_income_overrides` 可按 `YYYY-MM` 指定某个月的预计收入。实际工资到账时单独记一笔 `income`。退补税等真实到账或支出可以按其发生日期记录。
@@ -38,7 +38,10 @@ python3 youyu.py reconcile --input adjustment.json --receipt-mode compact
 python3 youyu.py --format text report --month 2026-11 --as-of 2026-11-28
 python3 youyu.py --format text simulate --price-cents 20000 --monthly-extra-cents 60000 --horizon-months 12 --annual-return-percent 3.5
 python3 youyu.py view --month 2026-11 --as-of 2026-11-28 --output report.html
-python3 youyu.py serve --port 8765
+python3 youyu.py --format text web start --port 8765 --idle-timeout 900 --open
+python3 youyu.py --format text web status
+python3 youyu.py --format text web stop
+python3 youyu.py serve --port 8765 --idle-timeout 900
 ```
 
 一笔虚构的记账输入示例如下。稳定 ID 优先使用来源提供的交易编号。两笔日期、金额相同的真实消费仍需各自的 ID。核销固定账单时可附带 `linked_plan_item`。
@@ -57,6 +60,6 @@ python3 youyu.py serve --port 8765
 
 ## MCP 客户端与 Hermes Agent
 
-支持本地 stdio MCP 的客户端可以启动 `python3 /项目绝对路径/youyu_mcp.py`。如需指定另一份账本，可追加 `--db /账本绝对路径` 或设置环境变量 `YOUYU_DB`。客户端可发现 `status`、`plan`、`set_plan`、`patch_plan`、`record`、`record_batch`、`correct`、`delete`、`reconcile`、`delete_adjustment`、`entries`、`adjustments`、`report`、`simulate`、`export_backup`、`import_backup` 共 16 个工具，命令行的 `describe` 可查看相同的业务参数。
+支持本地 stdio MCP 的客户端可以启动 `python3 /项目绝对路径/youyu_mcp.py`。如需指定另一份账本，可追加 `--db /账本绝对路径` 或设置环境变量 `YOUYU_DB`。默认以 `--web-ui on-demand`（或 `YOUYU_WEB_UI=on-demand`）运行：平时不启动 Web UI 以节省资源，后台 SQLite 账本持续可用，收到 `web_ui(action="start")` 命令后再按需启动并绘制网页（闲置自动关闭，也可传 `--web-ui disabled` 彻底禁用或 `--web-ui eager` 随 MCP 常驻）。客户端可发现 `status`、`plan`、`set_plan`、`patch_plan`、`record`、`record_batch`、`correct`、`delete`、`reconcile`、`delete_adjustment`、`entries`、`adjustments`、`report`、`simulate`、`export_backup`、`import_backup`、`web_ui` 共 17 个工具，命令行的 `describe` 可查看账本业务参数。
 
 在部署机接入 Hermes Agent 时，运行 `python3 skills/youyu-ledger/scripts/install_hermes_skill.py` 安装便携式 Skill 并获取可直接复制的 `~/.hermes/config.yaml` 配置片段，详见 [skills/youyu-ledger/references/hermes-setup.md](skills/youyu-ledger/references/hermes-setup.md)。

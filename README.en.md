@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/Dependencies-Zero-087c65" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL">
-  <img src="https://img.shields.io/badge/MCP-16%20Tools-7c5cbf" alt="MCP 16 Tools">
+  <img src="https://img.shields.io/badge/MCP-17%20Tools-7c5cbf" alt="MCP 17 Tools">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a>
 </p>
 
@@ -49,7 +49,7 @@ Most expense trackers only look backward, while spreadsheet models are tedious t
 | Mode | How to Launch | Storage | Best For |
 |---|---|---|---|
 | **AI Agent / Text-First CLI** | `youyu_mcp.py` (MCP) or `youyu.py --format text` | Local SQLite (WAL) | Everyday chat bookkeeping via Hermes Agent, budget checks, text-based purchase simulations |
-| **Live Local Web UI** | `python3 youyu.py serve` (`127.0.0.1:8765`) | Shared SQLite DB | Visual charts, 6 interactive views, editing plans in real time synced with AI/CLI |
+| **Live Local Web UI (On-Demand)** | `youyu.py web start` / MCP `web_ui` / `youyu.py serve` | Shared SQLite DB | Stays off by default to save resources; launches & renders on command with idle auto-shutdown |
 | **Offline Single-File / Snapshot** | Open [work/purchase-impact.html](work/purchase-impact.html) or `youyu.py view` | Browser `localStorage` / Read-only HTML | Zero-Python offline planning, mobile Safari, archived monthly snapshots |
 
 ---
@@ -102,7 +102,7 @@ Most expense trackers only look backward, while spreadsheet models are tedious t
 ```mermaid
 flowchart LR
     CLI["CLI<br/>youyu.py --format text|json"] --> CORE["Unified API & Schemas<br/>youyu.py :: execute()"]
-    MCP["MCP stdio Server<br/>youyu_mcp.py (16 Tools)"] --> CORE
+    MCP["MCP stdio Server<br/>youyu_mcp.py (17 Tools)"] --> CORE
     HERMES["Hermes Agent<br/>skills/youyu-ledger/SKILL.md"] -.-> MCP
     WEB["Local HTTP Server<br/>youyu_web.py (127.0.0.1)"] --> CORE
     UI["Single-File Web UI<br/>work/purchase-impact.html"] <--> WEB
@@ -127,12 +127,23 @@ cd Kanade_Bank
 python3 -m unittest discover -v
 ```
 
-### Option 1: Live Local Web Ledger (Synced with SQLite & AI)
+### Option 1: On-Demand Live Local Web Ledger (Resource-Saving, Synced with SQLite & AI)
+
+By default the Web UI stays off so zero HTTP server or rendering resources are consumed while SQLite & MCP run in the background. Launch it only when you want charts, then stop it manually or let idle timeout shut it down:
 
 ```sh
-python3 youyu.py serve
-# Open http://127.0.0.1:8765/ (localhost-only with Host/Origin protection)
+# Start Web UI on demand in the background (auto-stops after 900s idle; --open launches browser)
+python3 youyu.py --format text web start --port 8765 --idle-timeout 900 --open
+
+# Check status / stop Web UI anytime (SQLite DB keeps running in the background)
+python3 youyu.py --format text web status
+python3 youyu.py --format text web stop
+
+# Foreground mode is also supported with optional idle auto-shutdown:
+python3 youyu.py serve --port 8765 --idle-timeout 900
 ```
+
+> In MCP (`youyu_mcp.py`), set `--web-ui on-demand|disabled|eager` or `YOUYU_WEB_UI=on-demand` (default). In `on-demand` mode, no Web UI starts at boot; the `web_ui` tool (`start` / `status` / `stop`) launches and tears down the Web UI on command while keeping the SQLite ledger available continuously.
 
 ### Option 2: Zero-Python Static Single File
 

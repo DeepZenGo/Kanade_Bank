@@ -25,19 +25,18 @@ def _yaml_quote(value):
     return f'"{escaped}"'
 
 
-def build_mcp_yaml_snippet(*, python_bin, mcp_script=MCP_ENTRY, db_path=None):
+def build_mcp_yaml_snippet(*, python_bin, mcp_script=MCP_ENTRY, db_path=None, web_ui_mode="on-demand"):
     lines = [
         "mcp_servers:",
         "  youyu:",
         f"    command: {_yaml_quote(python_bin)}",
         "    args:",
         f"      - {_yaml_quote(mcp_script)}",
+        "    env:",
+        f"      YOUYU_WEB_UI: {_yaml_quote(web_ui_mode)}",
     ]
     if db_path:
-        lines.extend([
-            "    env:",
-            f"      YOUYU_DB: {_yaml_quote(Path(db_path).expanduser().resolve())}",
-        ])
+        lines.append(f"      YOUYU_DB: {_yaml_quote(Path(db_path).expanduser().resolve())}")
     lines.extend([
         "    enabled: true",
         "    timeout: 60",
@@ -87,6 +86,8 @@ def main(argv=None):
                         help=f"Destination skill directory (default: {DEFAULT_TARGET})")
     parser.add_argument("--db", default=None,
                         help="Optional custom SQLite ledger path to include as YOUYU_DB in the printed MCP snippet")
+    parser.add_argument("--web-ui", dest="web_ui_mode", choices=("on-demand", "disabled", "eager"), default="on-demand",
+                        help="Web UI policy for YOUYU_WEB_UI (default: on-demand, keeps Web UI off until commanded)")
     parser.add_argument("--python", dest="python_bin", default=sys.executable,
                         help="Python executable path for MCP config (default: current python3)")
     parser.add_argument("--force", action="store_true", help="Replace existing destination if present")
@@ -103,7 +104,7 @@ def main(argv=None):
     print()
     print("请将以下片段合并到你的 ~/.hermes/config.yaml 中（脚本不会自动修改 config.yaml）：")
     print("-" * 68)
-    print(build_mcp_yaml_snippet(python_bin=args.python_bin, db_path=args.db))
+    print(build_mcp_yaml_snippet(python_bin=args.python_bin, db_path=args.db, web_ui_mode=args.web_ui_mode))
     print("-" * 68)
     print()
     print("完成后可用以下命令快速自检：")

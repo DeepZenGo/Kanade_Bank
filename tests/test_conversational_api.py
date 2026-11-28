@@ -324,14 +324,15 @@ class ConversationalLedgerTests(unittest.TestCase):
         self.assertEqual(code2, 0)
         self.assertIn("已记一笔：支出 ¥35.00", buf2.getvalue())
 
-        # MCP exposes all 16 tools and handles status + patch_plan + delete_adjustment cleanly
+        # MCP exposes all 17 tools (16 ledger tools + on-demand web_ui) and handles status + patch_plan + delete_adjustment cleanly
         session = youyu_mcp.Session(self.db)
+        self.addCleanup(session.close)
         session.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
         session.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
         tools_res = session.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools_by_name = {t["name"]: t for t in tools_res["result"]["tools"]}
-        self.assertEqual(len(tools_by_name), 16)
-        self.assertTrue({"status", "patch_plan", "record_batch", "delete_adjustment"}.issubset(tools_by_name))
+        self.assertEqual(len(tools_by_name), 17)
+        self.assertTrue({"status", "patch_plan", "record_batch", "delete_adjustment", "web_ui"}.issubset(tools_by_name))
         self.assertFalse(tools_by_name["patch_plan"]["annotations"]["idempotentHint"])
         self.assertFalse(tools_by_name["delete_adjustment"]["annotations"]["idempotentHint"])
         self.assertTrue(tools_by_name["delete_adjustment"]["annotations"]["destructiveHint"])

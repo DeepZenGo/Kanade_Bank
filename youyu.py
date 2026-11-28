@@ -51,6 +51,7 @@ from youyu_text import (
     render_report,
     render_simulate,
     render_status,
+    render_web_ui_status,
 )
 
 
@@ -308,7 +309,7 @@ OPERATIONS = {
 }
 
 
-def render_app_html(*, snapshot=None, live=False, title=None):
+def render_app_html(*, snapshot=None, live=False, title=None, live_config=None):
     """Build a complete UTF-8 HTML document from the single-source UI template."""
     template = (ROOT / "work" / "purchase-impact.html").read_text(encoding="utf-8")
     injected = ""
@@ -316,7 +317,11 @@ def render_app_html(*, snapshot=None, live=False, title=None):
         data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).replace("<", r"\u003c")
         injected = '<script type="application/json" id="youyu-ai-view">' + data + "</script>"
     elif live:
-        injected = '<script type="application/json" id="youyu-live-config">{"live":true}</script>'
+        cfg = {"live": True}
+        if isinstance(live_config, dict):
+            cfg.update(live_config)
+        data = json.dumps(cfg, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
+        injected = '<script type="application/json" id="youyu-live-config">' + data + "</script>"
 
     if INJECT_MARKER in template:
         html = template.replace(INJECT_MARKER, injected, 1)
@@ -767,6 +772,25 @@ def cli(argv=None):
     serve_cmd = commands.add_parser("serve", help="Start local-only web UI synced with the SQLite ledger.")
     serve_cmd.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
     serve_cmd.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
+    serve_cmd.add_argument("--idle-timeout", type=float, default=0,
+                           help="Auto-stop Web UI after N idle seconds (0 = stay running until Ctrl+C)")
+    serve_cmd.add_argument("--open", dest="open_browser", action="store_true",
+                           help="Open Web UI in the default browser after starting")
+    serve_cmd.add_argument("--mode", choices=("foreground", "on-demand", "eager"), default="foreground",
+                           help=argparse.SUPPRESS)
+    serve_cmd.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
+
+    web_cmd = commands.add_parser("web", help="On-demand Web UI control (start/status/stop) without touching the background SQLite DB.")
+    web_sub = web_cmd.add_subparsers(dest="web_action", required=True)
+    web_start = web_sub.add_parser("start", help="Launch local Web UI on demand in the background (auto-stops when idle).")
+    web_start.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    web_start.add_argument("--port", type=int, default=8765, help="Bind port (default 8765; 0 = random free local port)")
+    web_start.add_argument("--idle-timeout", type=float, default=900,
+                           help="Auto-stop Web UI after N idle seconds to save resources (default 900; 0 = manual stop)")
+    web_start.add_argument("--open", dest="open_browser", action="store_true",
+                           help="Open Web UI in the default browser after starting")
+    web_sub.add_parser("status", help="Check whether the on-demand Web UI is running.")
+    web_sub.add_parser("stop", help="Stop the running Web UI to free resources (SQLite DB stays available).")
 
     args = vars(parser.parse_args(argv))
     command = args.pop("command")
@@ -774,8 +798,51 @@ def cli(argv=None):
     db = args.pop("db") or resolve_default_db()
     if command == "serve":
         from youyu_web import serve_http
-        serve_http(db, host=args["host"], port=args["port"])
-        return 0
+        try:
+            serve_http(
+                db,
+                host=args["host"],
+                port=args["port"],
+                idle_timeout_seconds=args["idle_timeout"],
+                open_browser=args["open_browser"],
+                mode=args["mode"],
+                quiet=args["quiet"],
+            )
+            return 0
+        except (ValueError, OSError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 1
+
+    if command == "web":
+        from youyu_web import get_web_ui_status, resolve_web_ui_mode, start_background_web_ui, stop_web_ui
+        web_action = args.pop("web_action")
+        try:
+            web_mode = resolve_web_ui_mode()
+            if web_action == "start":
+                res = start_background_web_ui(
+                    db,
+                    host=args["host"],
+                    port=args["port"],
+                    idle_timeout_seconds=args["idle_timeout"],
+                    open_browser=args["open_browser"],
+                    web_ui_mode=web_mode,
+                )
+            elif web_action == "stop":
+                res = stop_web_ui(db, web_ui_mode=web_mode)
+            else:
+                res = get_web_ui_status(db, web_ui_mode=web_mode)
+            res["summary_text"] = render_web_ui_status(res)
+            message = {"api_version": API_VERSION, "ok": True, "result": res}
+        except (ValueError, OSError, RuntimeError) as exc:
+            message = {"api_version": API_VERSION, "ok": False, "error": str(exc)}
+        if output_format == "text":
+            if message["ok"]:
+                print(message["result"]["summary_text"])
+                return 0
+            print(f"错误：{message['error']}", file=sys.stderr)
+            return 1
+        print(json.dumps(message, ensure_ascii=False, allow_nan=False))
+        return 0 if message["ok"] else 1
 
     action = command.replace("-", "_")
     params = {key: value for key, value in args.items() if value is not None}
