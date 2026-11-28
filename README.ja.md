@@ -65,7 +65,7 @@
   5. **最低貯蓄ライン（最少储蓄）**：複数の月次貯蓄目標額と固定費控除後の余力を比較。
   6. **明細と予算（账单与预算）**：共有日次予算、カテゴリ別月次予算、カテゴリ構成バーと多条件フィルタ、スマート自動分類ダイアログ、未払い固定費・単発予定のワンクリック消込、過去月の計画スナップショット参照、前月比、バックアップの書き出し・復元。
 - **スマート自動分類・自己学習・多次元統計（Schema v3）**：支出 12 / 収入 6 の標準 2 階層カテゴリ体系、同義語正規化、120 以上の組み込み店舗/キーワード辞書、修正時にルールを覚える `category_rules`、SQLite 読取専用統計ビュー、多期間統計 `stats`（今日/今週/今月/先月/直近7・30日/今年/任意期間・公平な前期比・上位店舗・タグ・推移・高頻度少額インサイト・カテゴリ予算警告）を実装。
-- **堅牢なデータ保護**：SQLite WAL 同時実行、`expected_revision` 楽観ロック、`expected_original` による編集・削除保護、安定 ID による冪等リトライ、読取専用時の無断 DB 作成防止、インポート前事前検証、v1/v2 → v3 自動スキーマ移行。
+- **堅牢なデータ保護**：SQLite WAL 同時実行、`expected_revision` 楽観ロック、`expected_original` による編集・削除保護、安定 ID による冪等リトライ、読取専用時の無断 DB 作成防止、インポート前事前検証、v1/v2 → v3 自動スキーマ移行、カスタム正規表現の ReDoS 対策、およびローカル Web のセッショントークン・クリックジャッキング防御（`X-Frame-Options: DENY` / `CSP frame-ancestors 'none'`）。
 
 ---
 
@@ -220,7 +220,7 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --db "$HOME/Document
 - [AGENTS.md](AGENTS.md)：AI エージェント向け操作リファレンス（中国語）
 - [youyu-savings-spec.md](youyu-savings-spec.md)：v0.9 製品仕様書・受け入れ基準（中国語）
 - [skills/youyu-ledger/](skills/youyu-ledger/SKILL.md)：Hermes Agent 用ポータブル Skill v2.0・分類辞書・返信テンプレート・導入スクリプト
-- [tests/](tests/test_smart_bookkeeping.py)：46 件の自動ユニット／仕様受け入れ／スマート記帳／MCP／HTTP／WAL テスト
+- [tests/](tests/test_smart_bookkeeping.py)：51 件の自動ユニット／仕様受け入れ／スマート記帳／MCP／HTTP／セキュリティ／WAL テスト
 
 ## ロードマップ
 

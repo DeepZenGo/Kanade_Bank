@@ -98,7 +98,11 @@ def _validate_category_budgets(value):
     result = {}
     for raw_cat, amount in value.items():
         cat = _text(raw_cat, "category_budgets key")
-        result[cat] = _amount(amount, f"category_budgets[{cat}]")
+        norm_cat, _, _ = normalize_category("expense", cat)
+        cents = _amount(amount, f"category_budgets[{cat}]")
+        if norm_cat in result and result[norm_cat] != cents:
+            raise ValueError(f"conflicting category_budgets entries for canonical category: {norm_cat}")
+        result[norm_cat] = cents
     return result
 
 
@@ -1058,23 +1062,44 @@ def _ensure_bookkeeping_plan_in_tx(db, earliest_date):
         updated = copy.deepcopy(plan)
         updated["opening_date"] = earliest_date
         encoded = json.dumps(updated, ensure_ascii=False, allow_nan=False)
-        db.execute("UPDATE plan SET document=? WHERE singleton=1", (encoded,))
+        next_revision = current["revision"] + 1
+        db.execute("UPDATE plan SET revision=?, document=? WHERE singleton=1", (next_revision, encoded))
         if _table_exists(db, "plan_snapshots"):
+            existing_snaps = list_plan_snapshots(db)
+            for snap_month, snap in existing_snaps.items():
+                if snap["plan"]["opening_date"] > earliest_date:
+                    snap_plan = copy.deepcopy(snap["plan"])
+                    snap_plan["opening_date"] = earliest_date
+                    db.execute(
+                        "UPDATE plan_snapshots SET document=? WHERE month=?",
+                        (json.dumps(snap_plan, ensure_ascii=False, allow_nan=False), snap_month),
+                    )
             db.execute(
                 "INSERT OR IGNORE INTO plan_snapshots(month,revision,document) VALUES(?,?,?)",
-                (earliest_date[:7], current["revision"], encoded),
+                (earliest_date[:7], next_revision, encoded),
             )
         return updated, False
     return plan, False
 
 
 def _upsert_category_rule_in_tx(db, payload):
+    explicit_id = isinstance(payload, dict) and payload.get("id") is not None
     rule = validate_category_rule(payload)
     now = _utc_now_iso()
-    existing_row = db.execute(
+    by_id = (
+        db.execute("SELECT * FROM category_rules WHERE id=?", (rule["id"],)).fetchone()
+        if explicit_id
+        else None
+    )
+    by_key = db.execute(
         "SELECT * FROM category_rules WHERE kind=? AND match_type=? AND lower(pattern)=lower(?)",
         (rule["kind"], rule["match_type"], rule["pattern"]),
     ).fetchone()
+    if by_id is not None and by_key is not None and by_id["id"] != by_key["id"]:
+        raise ValueError(
+            f"category rule conflicts with existing rule {by_key['id']} for the same kind, match_type, and pattern"
+        )
+    existing_row = by_id if by_id is not None else by_key
     if existing_row is not None:
         existing = _row_to_rule(existing_row)
         merged = {
@@ -1093,9 +1118,10 @@ def _upsert_category_rule_in_tx(db, payload):
             "updated_at": now,
         }
         db.execute(
-            "UPDATE category_rules SET pattern=:pattern,category=:category,subcategory=:subcategory,"
-            "tags_json=:tags_json,linked_plan_item=:linked_plan_item,priority=:priority,"
-            "source=:source,updated_at=:updated_at WHERE id=:id",
+            "UPDATE category_rules SET kind=:kind,match_type=:match_type,pattern=:pattern,"
+            "category=:category,subcategory=:subcategory,tags_json=:tags_json,"
+            "linked_plan_item=:linked_plan_item,priority=:priority,source=:source,"
+            "updated_at=:updated_at WHERE id=:id",
             merged,
         )
         return _row_to_rule(merged), False
@@ -1155,15 +1181,20 @@ def upsert_category_rule(db, payload, *, apply_to_existing=False):
                 if match_user_rule(saved, merchant=tx["merchant"], text=combined):
                     merged_tags = normalize_tags(tx["tags"] + saved["tags"])
                     new_link = tx["linked_plan_item"] or saved["linked_plan_item"]
+                    if saved["subcategory"]:
+                        new_sub = saved["subcategory"]
+                    elif tx["category"] == saved["category"]:
+                        new_sub = tx["subcategory"]
+                    else:
+                        new_sub = ""
                     changed = (
                         tx["category"] != saved["category"]
-                        or (saved["subcategory"] and tx["subcategory"] != saved["subcategory"])
+                        or new_sub != tx["subcategory"]
                         or merged_tags != tx["tags"]
                         or new_link != tx["linked_plan_item"]
                         or tx["needs_review"]
                     )
                     if changed:
-                        new_sub = saved["subcategory"] or tx["subcategory"]
                         db.execute(
                             "UPDATE transactions SET category=?,subcategory=?,tags_json=?,linked_plan_item=?,"
                             "category_source='learned_rule',needs_review=0 WHERE id=?",
@@ -1414,6 +1445,8 @@ def book_smart_transactions(db, raw_items, *, default_date, auto_init=True):
             plan, _ = _ensure_bookkeeping_plan_in_tx(db, earliest_date)
 
         user_rules = list_category_rules(db)
+        snapshots = list_plan_snapshots(db)
+        latest_snap_month = max(snapshots.keys()) if snapshots else None
         all_rows = list_transactions(db)
         month_rows_map = {}
         for r in all_rows:
@@ -1423,8 +1456,13 @@ def book_smart_transactions(db, raw_items, *, default_date, auto_init=True):
         seen_in_batch = {}
         for item in prepared:
             tx_month = item["date"][:7]
+            eff_plan = plan
+            if snapshots and latest_snap_month is not None and tx_month < latest_snap_month:
+                eligible = [m for m in snapshots if m <= tx_month]
+                if eligible:
+                    eff_plan = snapshots[max(eligible)]["plan"]
             pending_fixed, pending_one_offs = _pending_plan_items_for_month(
-                plan, month_rows_map.get(tx_month, []), tx_month
+                eff_plan, month_rows_map.get(tx_month, []), tx_month
             )
             cls = classify_transaction(
                 item,
@@ -1478,8 +1516,11 @@ def replace_transaction_with_meta(db, payload, expected_original, *, learn_rule=
         raise ValueError("a correction must preserve the transaction id")
     rule_spec = None
     if learn_rule is not None:
-        if not isinstance(learn_rule, dict):
-            raise ValueError("learn_rule must be a JSON object")
+        _object(
+            learn_rule,
+            (),
+            ("kind", "match_type", "pattern", "category", "subcategory", "tags", "linked_plan_item", "priority"),
+        )
         rule_draft = {
             "kind": learn_rule.get("kind", tx["kind"]),
             "match_type": learn_rule.get("match_type", "merchant_contains" if tx["merchant"] else "keyword"),

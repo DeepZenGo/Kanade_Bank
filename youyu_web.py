@@ -7,6 +7,7 @@ The Web UI is started lazily only upon explicit command (CLI `web start`, MCP
 command (`web stop` / `POST /api/shutdown`) or automatically after inactivity.
 """
 
+from calendar import monthrange
 from contextlib import closing
 from datetime import date, datetime, timezone
 import hashlib
@@ -153,21 +154,30 @@ def _database_ready(db_path):
 def _is_local_origin(origin, *, expected_port=None):
     if not origin:
         return True
-    parsed = urlparse(origin)
-    if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in LOCAL_HOSTS:
-        return False
-    if expected_port is not None:
-        origin_port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
-        if origin_port != expected_port:
+    try:
+        parsed = urlparse(origin)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or host not in LOCAL_HOSTS:
             return False
+        if expected_port is not None:
+            origin_port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+            if origin_port != expected_port:
+                return False
+    except ValueError:
+        return False
     return True
 
 
 def _is_local_host_header(host):
     if not host:
         return True
-    parsed = urlparse("http://" + host)
-    return (parsed.hostname or "").lower() in LOCAL_HOSTS
+    try:
+        parsed = urlparse("http://" + host)
+        # Validate port if present so malformed Host headers fail closed (403) rather than 500
+        _ = parsed.port
+        return (parsed.hostname or "").lower() in LOCAL_HOSTS
+    except ValueError:
+        return False
 
 
 def _is_owned_dir_safe(path):
@@ -462,8 +472,12 @@ def load_live_state(db_path, month=None, as_of=None):
         if cutoff < plan["opening_date"]:
             cutoff = plan["opening_date"]
             target_month = validated_month or cutoff[:7]
-        entries = list_transactions(db, end=cutoff)
-        adjustments = list_adjustments(db, end=cutoff)
+        year_num, month_num = int(target_month[:4]), int(target_month[5:7])
+        target_month_start = f"{target_month}-01"
+        target_month_end = f"{target_month}-{monthrange(year_num, month_num)[1]:02d}"
+        entries_end = max(cutoff, target_month_end) if as_of is None else cutoff
+        entries = list_transactions(db, end=entries_end)
+        adjustments = list_adjustments(db, end=entries_end)
         rules = list_category_rules(db)
         snap = _resolve_month_snapshot(db, target_month)
         report = monthly_report(plan, entries, target_month, cutoff, adjustments=adjustments, month_plan_snapshot=snap)
@@ -472,6 +486,7 @@ def load_live_state(db_path, month=None, as_of=None):
             basis_report = report
             stats_period = "month"
             stats_start = stats_end = None
+            stats_entries = entries
         else:
             cutoff_snap = _resolve_month_snapshot(db, cutoff[:7])
             basis_report = monthly_report(
@@ -481,12 +496,13 @@ def load_live_state(db_path, month=None, as_of=None):
             cov = report["coverage"]
             if cov["first_day"] and cov["last_day"]:
                 stats_start, stats_end = cov["first_day"], cov["last_day"]
+                stats_entries = entries
             else:
-                stats_start = stats_end = None
-                stats_period = "month"
+                stats_start, stats_end = target_month_start, target_month_end
+                stats_entries = []
         month_stats = compute_stats(
             plan,
-            entries,
+            stats_entries,
             period=stats_period,
             as_of=cutoff,
             start=stats_start,
@@ -635,6 +651,8 @@ def make_handler(db_path, *, runtime=None):
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -688,28 +706,30 @@ def serve_http(
     runtime = WebRuntime(resolved, checked_host, checked_port, idle_timeout_seconds=timeout, mode=mode)
     server = create_server(resolved, host=checked_host, port=checked_port, runtime=runtime)
     sfile = state_file_path(resolved)
-    _write_state_file(sfile, runtime.state_record())
-    runtime.start_idle_watchdog()
-
-    if quiet:
-        _detach_stderr_to_devnull()
-
     prev_sigterm = None
     installed_sigterm = False
-    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
-        def _handle_sigterm(signum, frame):
-            runtime.request_shutdown(reason="sigterm", async_call=True)
-        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
-        installed_sigterm = True
-
-    if open_browser:
-        _open_browser_safely(runtime.url)
-
-    if not quiet:
-        idle_hint = f"｜闲置 {int(timeout)} 秒自动关闭" if timeout > 0 else ""
-        print(f"有余本地账本已启动：{runtime.url}  （账本：{resolved}{idle_hint}）", flush=True)
-        print("按 Ctrl+C 停止服务（关闭网页不影响后台 SQLite 账本）。", flush=True)
     try:
+        _write_state_file(sfile, runtime.state_record())
+        runtime.start_idle_watchdog()
+
+        if quiet:
+            _detach_stderr_to_devnull()
+
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+            def _handle_sigterm(signum, frame):
+                runtime.request_shutdown(reason="sigterm", async_call=True)
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+
+        if open_browser:
+            timer = threading.Timer(0.1, _open_browser_safely, args=(runtime.url,))
+            timer.daemon = True
+            timer.start()
+
+        if not quiet:
+            idle_hint = f"｜闲置 {int(timeout)} 秒自动关闭" if timeout > 0 else ""
+            print(f"有余本地账本已启动：{runtime.url}  （账本：{resolved}{idle_hint}）", flush=True)
+            print("按 Ctrl+C 停止服务（关闭网页不影响后台 SQLite 账本）。", flush=True)
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
         runtime.request_shutdown(reason="interrupt", async_call=False)
@@ -1001,28 +1021,37 @@ class OnDemandWebServer:
                 )
                 server = create_server(self.db_path, host=checked_host, port=checked_port, runtime=runtime)
                 sfile = state_file_path(self.db_path)
-                _write_state_file(sfile, runtime.state_record())
-                runtime.start_idle_watchdog()
+                try:
+                    _write_state_file(sfile, runtime.state_record())
+                    runtime.start_idle_watchdog()
 
-                def _serve():
-                    try:
-                        server.serve_forever(poll_interval=0.1)
-                    finally:
-                        runtime._stop_event.set()
-                        server.server_close()
-                        _remove_state_file(sfile, expected_token=runtime.shutdown_token)
-                        with self._lock:
-                            if self._runtime is runtime:
-                                self._server = None
-                                self._runtime = None
-                                self._thread = None
+                    def _serve():
+                        try:
+                            server.serve_forever(poll_interval=0.1)
+                        finally:
+                            runtime._stop_event.set()
+                            server.server_close()
+                            _remove_state_file(sfile, expected_token=runtime.shutdown_token)
+                            with self._lock:
+                                if self._runtime is runtime:
+                                    self._server = None
+                                    self._runtime = None
+                                    self._thread = None
 
-                thread = threading.Thread(target=_serve, name="youyu-on-demand-web", daemon=True)
-                self._server = server
-                self._runtime = runtime
-                self._thread = thread
-                thread.start()
-                snapshot = runtime.health_snapshot()
+                    thread = threading.Thread(target=_serve, name="youyu-on-demand-web", daemon=True)
+                    self._server = server
+                    self._runtime = runtime
+                    self._thread = thread
+                    thread.start()
+                    snapshot = runtime.health_snapshot()
+                except BaseException:
+                    runtime._stop_event.set()
+                    server.server_close()
+                    _remove_state_file(sfile, expected_token=runtime.shutdown_token)
+                    self._server = None
+                    self._runtime = None
+                    self._thread = None
+                    raise
         if existing_info is not None:
             existing_info["opened_browser"] = _open_browser_safely(existing_info["url"]) if open_browser else False
             return existing_info

@@ -4,6 +4,7 @@ from calendar import monthrange
 from datetime import date
 import math
 
+from youyu_classify import name_matches_plan_item
 from youyu_stats import evaluate_category_budgets
 from youyu_store import MAX_CENTS
 
@@ -912,19 +913,6 @@ def ledger_status(
     }
 
 
-def _name_matches(name, category, note):
-    norm_name = name.strip().lower()
-    if not norm_name:
-        return False
-    cat = (category or "").strip().lower()
-    nt = (note or "").strip().lower()
-    return (
-        norm_name == cat
-        or (len(norm_name) >= 2 and (norm_name in cat or norm_name in nt))
-        or (len(cat) >= 2 and cat in norm_name)
-    )
-
-
 def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
     hints = []
     if idempotent_replay:
@@ -998,8 +986,8 @@ def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
         if bb is not None:
             if tx["kind"] == "expense":
                 for item in bb["pending_fixed_expenses"]:
-                    if item["amount_cents"] == tx["amount_cents"] or _name_matches(
-                        item["name"], tx["category"], tx.get("note", "")
+                    if item["amount_cents"] == tx["amount_cents"] or name_matches_plan_item(
+                        item["name"], tx["category"], tx.get("merchant", ""), tx.get("note", "")
                     ):
                         hints.append({
                             "code": "possible_fixed_bill_match",
@@ -1016,7 +1004,7 @@ def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
             for ev in bb["pending_one_off_events"]:
                 if ev["kind"] == tx["kind"] and (
                     ev["amount_cents"] == tx["amount_cents"]
-                    or _name_matches(ev["name"], tx["category"], tx.get("note", ""))
+                    or name_matches_plan_item(ev["name"], tx["category"], tx.get("merchant", ""), tx.get("note", ""))
                 ):
                     hints.append({
                         "code": "possible_one_off_match",
@@ -1091,20 +1079,25 @@ def build_action_receipt(
 
     month_reports_cache = {}
     seen_cat_months = set()
+    seen_budget_hints = set()
     for item in tx_list:
         tx = item["transaction"]
         tx_month = tx["date"][:7]
         mrep = _get_month_report(tx_month, max(as_of, tx["date"]))
         if action in ("record", "record_batch", "smart_record", "correct"):
-            hints.extend(
-                _tx_hints(
-                    tx,
-                    transactions,
-                    plan,
-                    mrep,
-                    idempotent_replay=item["idempotent_replay"],
-                )
-            )
+            for h in _tx_hints(
+                tx,
+                transactions,
+                plan,
+                mrep,
+                idempotent_replay=item["idempotent_replay"],
+            ):
+                if h["code"] in ("category_budget_exceeded", "category_budget_high"):
+                    bkey = (h["code"], h.get("category"), tx_month)
+                    if bkey in seen_budget_hints:
+                        continue
+                    seen_budget_hints.add(bkey)
+                hints.append(h)
             cat_key = (tx_month, tx["kind"], tx["category"])
             if cat_key not in seen_cat_months:
                 seen_cat_months.add(cat_key)

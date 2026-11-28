@@ -29,6 +29,7 @@ from youyu_stats import (
     PERIOD_PRESETS,
     TREND_GRANULARITIES,
     compute_stats,
+    resolve_period,
     uninitialized_stats,
 )
 from youyu_store import (
@@ -710,7 +711,8 @@ def execute(action, params, db_path=None):
                     st_out["summary_text"] = render_stats(st_out)
                 return st_out
             rows = list_transactions(db)
-            snap = _resolve_month_snapshot(db, (start_arg or cutoff)[:7])
+            pinfo = resolve_period(period, cutoff, start=start_arg, end=end_arg)
+            snap = _resolve_month_snapshot(db, pinfo["start"][:7])
             st_out = compute_stats(
                 env["plan"],
                 rows,

@@ -433,7 +433,7 @@ _BUILTIN_RULE_SPECS = (
         "猫眼", "淘票票", "万达影城", "电影票", "看电影", "大麦", "演唱会", "话剧", "音乐会", "脱口秀", "livehouse",
     )),
     ("expense", "娱乐", "游戏充值", "high", (
-        "steam", "playstation", "psn", "nintendo", "eshop", "switch游戏", "王者荣耀", "原神", "崩坏", "米哈游", "游戏充值", "氪金", "点券", "月卡",
+        "steam", "playstation", "psn", "nintendo", "eshop", "switch游戏", "王者荣耀", "原神", "崩坏", "米哈游", "游戏充值", "氪金", "点券", "游戏月卡",
     )),
     ("expense", "娱乐", "运动健身", "high", (
         "健身房", "私教", "keep", "游泳馆", "羽毛球", "网球", "攀岩", "瑜伽", "台球", "球馆",
@@ -475,7 +475,7 @@ _BUILTIN_RULE_SPECS = (
         "apple store", "iphone", "ipad", "macbook", "airpods", "耳机", "键盘", "鼠标", "显示器", "充电器", "数据线", "充电宝", "手机壳", "硬盘", "相机", "显卡",
     )),
     ("expense", "购物", "服饰鞋包", "high", (
-        "优衣库", "uniqlo", "zara", "hm", "ur", "耐克", "nike", "阿迪达斯", "adidas", "lululemon",
+        "优衣库", "uniqlo", "zara", "h&m", "hm", "ur", "耐克", "nike", "阿迪达斯", "adidas", "lululemon",
         "衣服", "外套", "裤子", "裙子", "鞋子", "运动鞋", "卫衣", "衬衫", "包包", "羽绒服", "袜子",
     )),
     ("expense", "购物", "美妆护肤", "high", (
@@ -514,6 +514,15 @@ _BUILTIN_RULE_SPECS = (
 )
 
 
+def _compile_builtin_matcher(norm):
+    """Compile ASCII keywords with word boundaries to avoid substring false positives (e.g. 'ur' in 'burger')."""
+    if norm.isascii():
+        # For 'etc', also avoid matching English abbreviation 'etc.' while still matching '高速ETC' / 'ETC扣费'
+        suffix = r"(?![a-z0-9.])" if norm == "etc" else r"(?![a-z0-9])"
+        return re.compile(r"(?<![a-z0-9])" + re.escape(norm) + suffix)
+    return None
+
+
 def _build_builtin_index():
     high_entries = []
     low_entries = []
@@ -522,7 +531,7 @@ def _build_builtin_index():
         for kw in keywords:
             norm = kw.strip().lower()
             if norm:
-                target.append((len(norm), kind, norm, cat, sub, kw))
+                target.append((len(norm), kind, norm, _compile_builtin_matcher(norm), cat, sub, kw))
     # Longest keyword first so specific phrases (e.g. "宠物医院") beat shorter substrings ("医院")
     high_entries.sort(key=lambda x: (-x[0], x[2]))
     low_entries.sort(key=lambda x: (-x[0], x[2]))
@@ -627,11 +636,86 @@ def normalize_category(kind, category, subcategory=""):
     return cat, sub, False
 
 
+def _check_regex_safety(pattern):
+    """Reject high-risk catastrophic backtracking (ReDoS) regex constructs."""
+    in_class = False
+    # Stack entries track whether the current group contains an unbounded/repeating quantifier
+    group_has_repeat = [False]
+    i = 0
+    n = len(pattern)
+    last_atom_was_group_with_repeat = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = pattern[i + 1]
+                if not in_class and nxt.isdigit() and nxt != "0":
+                    raise ValueError("regex backreferences (e.g. \\1) are not allowed for safety")
+                i += 2
+            else:
+                i += 1
+            last_atom_was_group_with_repeat = False
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            last_atom_was_group_with_repeat = False
+            i += 1
+            continue
+        if ch == "(":
+            if pattern[i : i + 4] == "(?P=":
+                raise ValueError("regex backreferences ((?P=...)) are not allowed for safety")
+            group_has_repeat.append(False)
+            last_atom_was_group_with_repeat = False
+            i += 1
+            continue
+        if ch == ")":
+            had_repeat = group_has_repeat.pop() if len(group_has_repeat) > 1 else False
+            if had_repeat and group_has_repeat:
+                group_has_repeat[-1] = True
+            last_atom_was_group_with_repeat = had_repeat
+            i += 1
+            continue
+        if ch in ("+", "*"):
+            if last_atom_was_group_with_repeat:
+                raise ValueError("nested quantifiers in regex are not allowed for safety")
+            group_has_repeat[-1] = True
+            last_atom_was_group_with_repeat = False
+            # Consume optional lazy/possessive modifier
+            if i + 1 < n and pattern[i + 1] in ("?", "+"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "{":
+            m = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[i:])
+            if m:
+                min_rep = int(m.group(1))
+                max_str = m.group(2)
+                is_multi = (max_str is None and min_rep > 1) or (max_str == "") or (max_str is not None and max_str != "" and int(max_str) > 1)
+                if is_multi:
+                    if last_atom_was_group_with_repeat:
+                        raise ValueError("nested quantifiers in regex are not allowed for safety")
+                    group_has_repeat[-1] = True
+                last_atom_was_group_with_repeat = False
+                i += m.end()
+                if i < n and pattern[i] in ("?", "+"):
+                    i += 1
+                continue
+        last_atom_was_group_with_repeat = False
+        i += 1
+
+
 def validate_regex_pattern(pattern):
     if not isinstance(pattern, str) or not pattern.strip():
         raise ValueError("regex pattern must be a non-empty string")
     if len(pattern) > MAX_REGEX_LEN:
         raise ValueError(f"regex pattern exceeds {MAX_REGEX_LEN} characters")
+    _check_regex_safety(pattern)
     try:
         re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
@@ -654,27 +738,34 @@ def match_user_rule(rule, *, merchant, text):
         return pat_low in merch_low or pat_low in text_low
     if mtype == "regex":
         try:
+            _check_regex_safety(pat)
             rx = re.compile(pat, re.IGNORECASE)
-        except re.error:
+        except (re.error, ValueError):
             return False
         return bool((merchant and rx.search(merchant)) or (text and rx.search(text)))
     return False
 
 
+def _entry_matches(kw_low, compiled_rx, haystack):
+    if compiled_rx is not None:
+        return compiled_rx.search(haystack) is not None
+    return kw_low in haystack
+
+
 def _find_builtin_match(entries, kind, merchant_low, text_low):
     # First check explicit merchant match for higher precision, then combined text
     if merchant_low:
-        for _, r_kind, kw_low, cat, sub, raw_kw in entries:
-            if r_kind == kind and kw_low in merchant_low:
+        for _, r_kind, kw_low, compiled_rx, cat, sub, raw_kw in entries:
+            if r_kind == kind and _entry_matches(kw_low, compiled_rx, merchant_low):
                 return cat, sub, raw_kw
     if text_low:
-        for _, r_kind, kw_low, cat, sub, raw_kw in entries:
-            if r_kind == kind and kw_low in text_low:
+        for _, r_kind, kw_low, compiled_rx, cat, sub, raw_kw in entries:
+            if r_kind == kind and _entry_matches(kw_low, compiled_rx, text_low):
                 return cat, sub, raw_kw
     return None
 
 
-def _name_matches_plan_item(name, category, merchant, note):
+def name_matches_plan_item(name, category, merchant, note):
     norm_name = (name or "").strip().lower()
     if not norm_name:
         return False
@@ -691,17 +782,20 @@ def _name_matches_plan_item(name, category, merchant, note):
     return False
 
 
+_name_matches_plan_item = name_matches_plan_item
+
+
 def _match_pending_plan_link(kind, amount_cents, category, merchant, note, pending_fixed, pending_one_offs):
     if kind == "expense":
         for item in pending_fixed:
-            if item["amount_cents"] == amount_cents or _name_matches_plan_item(
+            if item["amount_cents"] == amount_cents or name_matches_plan_item(
                 item["name"], category, merchant, note
             ):
                 return f"fixed:{item['id']}", item["name"]
     for ev in pending_one_offs:
         if ev["kind"] == kind and (
             ev["amount_cents"] == amount_cents
-            or _name_matches_plan_item(ev["name"], category, merchant, note)
+            or name_matches_plan_item(ev["name"], category, merchant, note)
         ):
             return f"one_off:{ev['id']}", ev["name"]
     return "", ""
@@ -775,9 +869,21 @@ def classify_transaction(
                 break
 
         if matched_rule is not None:
-            category, subcategory, was_aliased = normalize_category(
-                kind, matched_rule["category"], matched_rule.get("subcategory", "") or raw_subcategory
+            rule_cat, rule_sub, was_aliased = normalize_category(
+                kind, matched_rule["category"], matched_rule.get("subcategory", "")
             )
+            if not rule_sub and raw_subcategory:
+                ai_cat_check, _, _ = normalize_category(kind, raw_category, "")
+                if ai_cat_check == rule_cat:
+                    rule_sub = raw_subcategory
+                elif not raw_category:
+                    known_subs = next(
+                        (item["subcategories"] for item in DEFAULT_TAXONOMY[kind] if item["category"] == rule_cat),
+                        (),
+                    )
+                    if raw_subcategory in known_subs:
+                        rule_sub = raw_subcategory
+            category, subcategory = rule_cat, rule_sub
             source = "learned_rule"
             confidence = 0.98
             matched_rule_id = matched_rule["id"]
@@ -793,11 +899,18 @@ def classify_transaction(
             ai_cat, ai_sub, ai_aliased = normalize_category(kind, raw_category, raw_subcategory)
             ai_is_specific = bool(ai_cat) and ai_cat != fallback_cat
 
-            # Priority 3: high-specificity builtin rule
-            # Check note/purpose first when merchant is a generic platform (e.g. Taobao + "买书")
-            is_generic_merchant = bool(merchant_low) and _find_builtin_match(_BUILTIN_LOW, kind, merchant_low, "") is not None
-            high_hit = None
-            if is_generic_merchant:
+            # Priority 3: high-specificity builtin rule.
+            # Vertical sub-brands (e.g. 美团单车, 京东外卖, 京东PLUS) match _BUILTIN_HIGH directly;
+            # only truly generic marketplaces (e.g. 淘宝, 京东, 美团) check note/purpose first.
+            merchant_high_hit = _find_builtin_match(_BUILTIN_HIGH, kind, merchant_low, "") if merchant_low else None
+            is_generic_merchant = (
+                bool(merchant_low)
+                and merchant_high_hit is None
+                and _find_builtin_match(_BUILTIN_LOW, kind, merchant_low, "") is not None
+            )
+            if merchant_high_hit is not None:
+                high_hit = merchant_high_hit
+            elif is_generic_merchant:
                 high_hit = _find_builtin_match(_BUILTIN_HIGH, kind, "", combined_low)
             else:
                 high_hit = _find_builtin_match(_BUILTIN_HIGH, kind, merchant_low, combined_low)

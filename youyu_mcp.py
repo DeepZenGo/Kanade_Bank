@@ -114,7 +114,7 @@ def list_tools():
             "annotations": {
                 "readOnlyHint": operation["readOnly"],
                 "destructiveHint": name in ("set_plan", "patch_plan", "correct", "delete", "reconcile", "delete_adjustment", "import_backup", "manage_rules"),
-                "idempotentHint": name not in ("delete", "delete_adjustment", "patch_plan", "manage_rules"),
+                "idempotentHint": name not in ("delete", "delete_adjustment", "patch_plan", "manage_rules", "smart_record"),
                 "openWorldHint": False,
             },
         })

@@ -65,7 +65,7 @@ Most expense trackers only look backward, while spreadsheet models are tedious t
   5. **Minimum Savings Floors**: Evaluate multiple monthly savings floors against post-fixed-cost surplus.
   6. **Ledger & Budget**: Shared daily spending budget, per-category monthly sub-budgets, interactive category breakdown bars & multi-field filters, smart auto-classify dialog, one-click fixed/one-off bill settlement, historical monthly plan snapshots, month-over-month deltas, and validated backup export/import.
 - **Smart Bookkeeping, Auto-Classification & Multi-Dimensional Analytics (Schema v3)**: Unified 12-expense / 6-income 2-level taxonomy, synonym normalization, 120+ built-in merchant/keyword rules, self-learning `category_rules`, zero-friction `bookkeeping_only` cold start, SQLite read-only analytics views, and multi-period `stats` (today/week/month/last_month/last_7d/last_30d/year/custom, fair period comparisons, top merchants, tags, payment methods, trends, large & frequent-small insights, and category budget warnings).
-- **Production-Grade Data Safety**: SQLite WAL concurrency, `expected_revision` optimistic locking on plans, `expected_original` guards on edits/deletes, idempotent transaction/reconciliation retries, read-only cold start without creating empty files, pre-validated backup import, and seamless v1/v2 → v3 schema migration.
+- **Production-Grade Data Safety**: SQLite WAL concurrency, `expected_revision` optimistic locking on plans, `expected_original` guards on edits/deletes, idempotent transaction/reconciliation retries, read-only cold start without creating empty files, pre-validated backup import, seamless v1/v2 → v3 schema migration, ReDoS-safe regex validation for custom rules, and local-only Web session token & clickjacking protection (`X-Frame-Options: DENY`, `CSP frame-ancestors 'none'`).
 
 ---
 
@@ -220,7 +220,7 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --db "$HOME/Document
 - [AGENTS.md](AGENTS.md) — AI agent command reference & rules (ZH)
 - [youyu-savings-spec.md](youyu-savings-spec.md) — v0.9 product specification & acceptance criteria (ZH)
 - [skills/youyu-ledger/](skills/youyu-ledger/SKILL.md) — Portable Hermes Agent Skill v2.0, taxonomy translation guide, reply templates & installer
-- [tests/](tests/test_smart_bookkeeping.py) — 46 automated unit, spec-acceptance, smart-bookkeeping, MCP, HTTP, and WAL tests
+- [tests/](tests/test_smart_bookkeeping.py) — 51 automated unit, spec-acceptance, smart-bookkeeping, MCP, HTTP, security, and WAL tests
 
 ## Roadmap
 

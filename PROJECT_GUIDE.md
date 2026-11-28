@@ -173,7 +173,7 @@ MCP 客户端 (youyu_mcp.py) ──┼──► youyu.py :: execute() ───�
    cd Kanade_Bank
    python3 -m unittest discover -v
    ```
-   看到 `Ran 25 tests ... OK` 即说明运行机环境就绪。
+   看到 `Ran 51 tests ... OK` 即说明运行机环境就绪。
 3. **在运行机接入 Hermes Agent（并将真实账本存放在仓库外）**：
    ```sh
    python3 skills/youyu-ledger/scripts/install_hermes_skill.py --db "$HOME/Documents/youyu/ledger.sqlite3"
@@ -250,6 +250,11 @@ MCP 客户端 (youyu_mcp.py) ──┼──► youyu.py :: execute() ───�
    - `first_deficit_month` 与 `min_balance_cents` 均统一限定在 `horizon_months` 内，不随是否设置 `goal_cents` 波动。
 4. **前后端一致性**：
    - `work/purchase-impact.html` 与 `youyu_report.py` 共享相同计算口径，包括支持 `monthly_income_cents: null`、逐月收入覆盖、单次计划款项、月中首月余量及备份校验。
+   - 在 Live 模式下前端保留 `bookkeeping_only` 账本模式（切换预测月数 `horizon` 不误触发 `set_plan`），自动分类弹窗仅提示而不静默改写固定账单核销选项。
+5. **智能分类、多维统计与本机安全不变量**：
+   - 垂直子品牌（如 `美团单车`、`京东外卖`、`京东PLUS`）优先于通用平台默认类；纯 ASCII 内置词使用词边界匹配；自定义正则拒绝嵌套量词与回溯引用（防 ReDoS）；跨一级分类命中/重分类且规则未设二级分类时清空原不匹配子类。
+   - `stats` 按解析后的查询起始月读取历史计划快照，仅在对比窗口完整可观测（`opening_date <= comparison_start`）时输出公平环比，`kind="income"` 不混入支出子预算与支出洞察，趋势跨度与 $O(1)$ 工作日计算防止超大自定义区间耗尽资源。
+   - 本机 HTTP 服务对畸形 `Host`/`Origin` fail-closed 返回 403，统一附带 `X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'`，并在启动异常路径确保释放已绑定 socket。
 
 ---
 
@@ -260,7 +265,7 @@ MCP 客户端 (youyu_mcp.py) ──┼──► youyu.py :: execute() ───�
 每次改动后执行以下命令即可完成全链路验证：
 
 ```sh
-# 1. 运行全部 Python 单元测试（25 项）
+# 1. 运行全部 Python 单元测试（51 项）
 python3 -m unittest discover -v
 
 # 2. 检查前端 JS 语法与 DOM data-* 绑定（需本机有 node）
@@ -315,7 +320,7 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --dry-run
   - 全部 6 个网页视图 + 「账单与预算」分类占比条形图、分类月度子预算管理、多条件筛选与弹窗智能分类；
   - 本机 SQLite WAL 实时同步、离线 HTML 快照、完整备份导入导出、v1/v2→v3 无损迁移、只读统计视图；
   - CLI（JSON/Text 双模式）、MCP 22 工具、标准二级分类与自学习规则引擎、零门槛 `bookkeeping_only` 模式、按需 Web UI 闲置自动关闭、便携式 Hermes Agent Skill v2.0 与自动化安装脚本；
-  - 46 项单元测试全覆盖。
+  - 51 项单元测试全覆盖（含分类边界、ReDoS 保护、历史快照统计、Web 安全头与异常清理等回归测试）。
 - **后续可选演进（规格书 P1）**：
   - 多储蓄目标管理或可保存的多套对比情景；
   - 分阶段收支计划与独立计息资金池；

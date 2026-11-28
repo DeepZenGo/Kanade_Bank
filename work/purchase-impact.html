@@ -3884,6 +3884,16 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
         daily_budget_cents: cleanRem.daily_budget_cents ?? null,
       };
     }
+    let planMode = "full";
+    if (isLiveServer && liveState?.initialized && liveState.plan?.plan_mode === "bookkeeping_only") {
+      const hasFullPlanData =
+        openingBal !== 0 ||
+        v.gross !== null ||
+        v.goal !== null ||
+        v.expenseRows.length > 0 ||
+        floors.length > 0;
+      if (!hasFullPlanData) planMode = "bookkeeping_only";
+    }
     return {
       opening_date: day,
       opening_balance_cents: openingBal,
@@ -3897,6 +3907,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       annual_return_percent: v.annualReturn,
       one_off_events: v.validOneOffs,
       opening_month_remaining: cleanRem,
+      plan_mode: planMode,
       category_budgets: categoryBudgets || {},
     };
   }
@@ -4131,13 +4142,15 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
   horizonInput.addEventListener("change", () => {
     const h = parseHorizon(horizonInput.value);
     if (h !== null) {selectedMonth = h; field("range").value = String(h);}
-    render(); commitPlan();
+    render();
+    if (!isLiveServer) commitPlan();
   });
   horizonSelect.addEventListener("change", () => {
     horizonInput.value = horizonSelect.value;
     selectedMonth = Number(horizonSelect.value);
     field("range").value = String(selectedMonth);
-    render(); commitPlan();
+    render();
+    if (!isLiveServer) commitPlan();
   });
   includeDailyCheck.addEventListener("change", () => {
     includeDailyInForecast = includeDailyCheck.checked;
@@ -4276,9 +4289,12 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       txSubcategory.value = preview.subcategory || "";
       if (preview.payment_method) txPayment.value = preview.payment_method;
       if (Array.isArray(preview.tags) && preview.tags.length) txTags.value = preview.tags.join(" ");
-      if (preview.suggested_link && !txLink.value) txLink.value = preview.suggested_link;
-      txClassifyHint.textContent = "已归类为 " + preview.category + (preview.subcategory ? "/" + preview.subcategory : "") +
+      let hintMsg = "已归类为 " + preview.category + (preview.subcategory ? "/" + preview.subcategory : "") +
         "（" + preview.matched_rule_label + "）";
+      if (preview.suggested_link && !txLink.value) {
+        hintMsg += "；疑似匹配待付计划「" + (preview.suggested_link_name || preview.suggested_link) + "」，如需核销请在下方手动选择。";
+      }
+      txClassifyHint.textContent = hintMsg;
     } catch (err) {
       txClassifyHint.textContent = "自动分类失败：" + err.message;
     }
@@ -4319,7 +4335,11 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       note: txNote.value.trim(),
       raw_input: prev ? (prev.raw_input || "") : "",
       linked_plan_item: txLink.value || "",
-      category_source: prev ? (prev.category !== catVal ? "user_explicit" : (prev.category_source || "manual")) : "manual",
+      category_source: prev
+        ? ((prev.category !== catVal || (prev.subcategory || "") !== txSubcategory.value.trim() || prev.category_source === "fallback")
+          ? "user_explicit"
+          : (prev.category_source || "manual"))
+        : "manual",
       needs_review: false
     };
     txSaving = true;
@@ -4534,12 +4554,20 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     const statusEl = field("cat-budget-status");
     const cat = String(catName || "").trim();
     if (!cat) {statusEl.textContent = "请填写分类名称。"; return;}
+    let displayCat = cat;
     try {
       if (isLiveServer && liveState?.initialized) {
-        await apiAction("patch_plan", {
+        const prevBudgets = liveState.plan?.category_budgets || {};
+        const res = await apiAction("patch_plan", {
           expected_revision: liveState.plan_revision,
           patch: {set_category_budgets: {[cat]: amountCentsOrNull}}
         });
+        if (amountCentsOrNull !== null && res?.plan?.category_budgets && !(cat in res.plan.category_budgets)) {
+          const matched = Object.keys(res.plan.category_budgets).find(
+            k => res.plan.category_budgets[k] === amountCentsOrNull && prevBudgets[k] !== amountCentsOrNull
+          );
+          if (matched) displayCat = matched;
+        }
         await refreshLiveState(activeLedgerMonth);
       } else {
         if (amountCentsOrNull === null) delete categoryBudgets[cat];
@@ -4548,8 +4576,8 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
         render();
       }
       statusEl.textContent = amountCentsOrNull === null
-        ? ("已移除「" + cat + "」分类月度子预算。")
-        : ("已设置「" + cat + "」分类月度子预算 ¥" + format(amountCentsOrNull) + "。");
+        ? ("已移除「" + displayCat + "」分类月度子预算。")
+        : ("已设置「" + displayCat + "」分类月度子预算 ¥" + format(amountCentsOrNull) + "。");
     } catch (err) {
       statusEl.textContent = "保存失败：" + err.message;
     }

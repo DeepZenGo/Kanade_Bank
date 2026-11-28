@@ -342,7 +342,7 @@ class ConversationalLedgerTests(unittest.TestCase):
         self.assertTrue(tools_by_name["stats"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools_by_name["categories"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools_by_name["classify_preview"]["annotations"]["readOnlyHint"])
-        self.assertTrue(tools_by_name["smart_record"]["annotations"]["idempotentHint"])
+        self.assertFalse(tools_by_name["smart_record"]["annotations"]["idempotentHint"])
         self.assertTrue(tools_by_name["manage_rules"]["annotations"]["destructiveHint"])
 
         st_call = session.handle({

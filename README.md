@@ -65,7 +65,7 @@
   5. **最少储蓄**：多档「每月至少存入」可行性对照与 12 个月保底新增。
   6. **账单与预算**：日常共享预算、待付固定账单/单次计划一键核销、历史月度计划快照回查、月度环比与完整备份导入导出。
 - **智能记账、自动分类与多维统计（Schema v3）**：统一 12 支出 + 6 收入标准二级分类体系、同义词归一化与 120+ 内置中文商户/场景词库；支持商户、标签、支付方式、原始口述与待复核标记；纠错分类时一步沉淀自学习规则（`category_rules`）；支持零门槛 `bookkeeping_only` 直接开记；提供多周期统计引擎（今日/本周/上周/本月/上月/近 7/30 天/本年/自定义区间、公平环比、Top 商户、标签、日/周/月趋势、大额 Top N、高频小额洞察）与分类月度子预算超支预警，并在 SQLite 内建只读统计视图。
-- **生产级数据安全机制**：SQLite WAL 并发模式、`expected_revision` 乐观锁、`expected_original` 改删防冲突、稳定流水 ID 幂等重试、只读操作不建库、坏备份预校验防残留空库、v1/v2 → v3 无损自动迁移。
+- **生产级数据安全机制**：SQLite WAL 并发模式、`expected_revision` 乐观锁、`expected_original` 改删防冲突、稳定流水 ID 幂等重试、只读操作不建库、坏备份预校验防残留空库、v1/v2 → v3 无损自动迁移、自定义正则 ReDoS 安全拦截与本机 Web 会话令牌 / 防点击劫持（`X-Frame-Options: DENY` + `CSP frame-ancestors 'none'`）保护。
 
 ---
 
@@ -225,7 +225,7 @@ python3 skills/youyu-ledger/scripts/install_hermes_skill.py --db "$HOME/Document
 - [youyu-savings-spec.md](youyu-savings-spec.md)：v0.9 产品规格书与验收用例
 - [skills/youyu-ledger/](skills/youyu-ledger/SKILL.md)：Hermes Agent Skill v2.0、二级分类翻译手册、标准回复模板与安装脚本
 - [youyu_classify.py](youyu_classify.py) · [youyu_stats.py](youyu_stats.py) · [youyu_store.py](youyu_store.py) · [youyu_report.py](youyu_report.py) · [youyu_text.py](youyu_text.py) · [youyu.py](youyu.py) · [youyu_mcp.py](youyu_mcp.py) · [youyu_web.py](youyu_web.py) · [work/purchase-impact.html](work/purchase-impact.html)
-- [tests/](tests/test_smart_bookkeeping.py)：46 项自动化单元测试与规格验收测试
+- [tests/](tests/test_smart_bookkeeping.py)：51 项自动化单元测试与规格验收测试
 
 ## 演进路线
 

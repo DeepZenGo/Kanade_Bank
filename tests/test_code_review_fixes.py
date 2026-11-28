@@ -18,7 +18,10 @@ from urllib.error import HTTPError
 import urllib.request
 
 from youyu import ROOT, execute, render_app_html
+import youyu_classify
 import youyu_mcp
+from youyu_store import list_plan_snapshots, open_db
+from youyu_text import _source_badge
 from youyu_web import (
     OnDemandWebServer,
     WebRuntime,
@@ -390,6 +393,302 @@ class CodeReviewRegressionTests(unittest.TestCase):
             youyu_mcp.serve(self.db, web_ui_mode="eager")
         self.assertIn("eager Web UI failed to start", fake_err.getvalue())
         self.assertEqual(json.loads(fake_out.getvalue().decode("utf-8").strip()), {"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    def test_classifier_vertical_subbrands_ascii_boundaries_and_redos_safety(self):
+        # Vertical sub-brands must NOT be shadowed by low-specificity parent platforms (美团 / 京东)
+        cases = [
+            ({"merchant": "美团单车", "note": ""}, ("交通", "共享单车", "builtin_rule")),
+            ({"merchant": "美团会员", "note": "月卡"}, ("通讯订阅", "会员订阅", "builtin_rule")),
+            ({"merchant": "京东外卖", "note": "黄焖鸡"}, ("餐饮", "外卖", "builtin_rule")),
+            ({"merchant": "京东PLUS", "note": "续费"}, ("通讯订阅", "会员订阅", "builtin_rule")),
+            # ASCII word boundary checks: 'ur'/'etc'/'aa' must not match inside unrelated words
+            ({"merchant": "Burger King", "note": "lunch", "category": "餐饮"}, ("餐饮", "", "ai_inferred")),
+            ({"merchant": "UR服装店", "note": "卫衣"}, ("购物", "服饰鞋包", "builtin_rule")),
+            ({"merchant": "", "note": "pens, notebooks, etc.", "category": "学习"}, ("学习", "", "ai_inferred")),
+            ({"merchant": "", "note": "高速ETC扣费"}, ("交通", "加油停车", "builtin_rule")),
+            ({"kind": "income", "merchant": "", "note": "SaaS 外包收入", "category": "兼职"}, ("兼职", "副业外包", "builtin_rule")),
+            ({"kind": "income", "merchant": "", "note": "朋友AA聚餐"}, ("退款/AA", "朋友AA", "builtin_rule")),
+            # '月卡' narrowed to '游戏月卡' so '洗车月卡' is not misclassified as game recharge
+            ({"merchant": "", "note": "洗车月卡"}, ("交通", "汽车养护", "builtin_rule")),
+        ]
+        for item, expected in cases:
+            res = youyu_classify.classify_transaction(item)
+            self.assertEqual((res["category"], res["subcategory"], res["category_source"]), expected, msg=str(item))
+
+        # ReDoS patterns & backreferences rejected; safe useful regexes accepted
+        for bad_rx in ("(a+)+b", "([a-z]+)*$", r"(\w+)\1", "(?P=foo)", "(a{1,5})+"):
+            with self.assertRaises(ValueError, msg=bad_rx):
+                youyu_classify.validate_regex_pattern(bad_rx)
+        self.assertEqual(youyu_classify.validate_regex_pattern(r"^(瑞幸|星巴克).*咖啡$"), r"^(瑞幸|星巴克).*咖啡$")
+
+    def test_rule_upsert_by_id_subcategory_reset_and_learn_rule_validation(self):
+        # Create rule with explicit ID, then update its pattern & match_type by ID (must not IntegrityError)
+        r1 = execute("manage_rules", {
+            "action": "upsert",
+            "rule": {
+                "id": "custom-rule-1",
+                "kind": "expense",
+                "match_type": "keyword",
+                "pattern": "旧词",
+                "category": "餐饮",
+            },
+        }, self.db)
+        self.assertTrue(r1["created"])
+
+        r2 = execute("manage_rules", {
+            "action": "upsert",
+            "rule": {
+                "id": "custom-rule-1",
+                "kind": "expense",
+                "match_type": "merchant_contains",
+                "pattern": "瑞幸",
+                "category": "娱乐",
+                "subcategory": "",
+            },
+        }, self.db)
+        self.assertFalse(r2["created"])
+        self.assertEqual(r2["rule"]["id"], "custom-rule-1")
+        self.assertEqual(r2["rule"]["match_type"], "merchant_contains")
+        self.assertEqual(r2["rule"]["pattern"], "瑞幸")
+
+        # Conflicting update of another rule's ID onto the same (kind, match_type, pattern) fails cleanly
+        execute("manage_rules", {
+            "action": "upsert",
+            "rule": {
+                "id": "custom-rule-2",
+                "kind": "expense",
+                "match_type": "merchant_contains",
+                "pattern": "星巴克",
+                "category": "餐饮",
+            },
+        }, self.db)
+        with self.assertRaises(ValueError):
+            execute("manage_rules", {
+                "action": "upsert",
+                "rule": {
+                    "id": "custom-rule-2",
+                    "kind": "expense",
+                    "match_type": "merchant_contains",
+                    "pattern": "瑞幸",
+                    "category": "娱乐",
+                },
+            }, self.db)
+
+        # Rule without subcategory must NOT keep mismatched subcategory from AI or historical entry
+        preview = execute("classify_preview", {
+            "item": {
+                "amount_cents": 1800,
+                "merchant": "瑞幸咖啡",
+                "category": "餐饮",
+                "subcategory": "咖啡饮品",
+            },
+            "as_of": "2026-11-28",
+        }, self.db)
+        self.assertEqual((preview["category"], preview["subcategory"]), ("娱乐", ""))
+
+        # Reclassify historical 购物/服饰鞋包 entry with cross-category rule having empty subcategory
+        booked = execute("smart_record", {
+            "item": {
+                "id": "uniqlo-1",
+                "date": "2026-11-20",
+                "amount_cents": 19900,
+                "merchant": "优衣库",
+                "purpose": "卫衣",
+            },
+            "as_of": "2026-11-28",
+        }, self.db)
+        self.assertEqual((booked["transaction"]["category"], booked["transaction"]["subcategory"]), ("购物", "服饰鞋包"))
+        execute("manage_rules", {
+            "action": "upsert",
+            "rule": {
+                "kind": "expense",
+                "match_type": "merchant_contains",
+                "pattern": "优衣库",
+                "category": "人情",
+                "subcategory": "",
+            },
+            "apply_to_existing": True,
+        }, self.db)
+        re_entry = execute("entries", {"keyword": "uniqlo-1"}, self.db)[0]
+        self.assertEqual((re_entry["category"], re_entry["subcategory"]), ("人情", ""))
+
+        # Unknown key inside learn_rule must raise ValueError instead of silently falling back
+        with self.assertRaises(ValueError):
+            execute("correct", {
+                "expected_original": re_entry,
+                "replacement": dict(re_entry, category="购物", subcategory="服饰鞋包"),
+                "learn_rule": {"patern": "优衣库"},
+            }, self.db)
+
+    def test_stats_historical_snapshot_income_mode_fair_comparison_and_span_guards(self):
+        # set_plan normalizes category_budgets aliases ('吃饭' -> '餐饮')
+        p_oct = make_plan(opening_date="2026-10-01", category_budgets={"吃饭": 10000})
+        saved = execute("set_plan", {"plan": p_oct, "expected_revision": 0, "effective_month": "2026-10"}, self.db)
+        self.assertEqual(saved["plan"]["category_budgets"], {"餐饮": 10000})
+
+        execute("patch_plan", {
+            "expected_revision": 1,
+            "effective_month": "2026-11",
+            "patch": {"set_category_budgets": {"餐饮": 50000}},
+        }, self.db)
+
+        execute("smart_record", {
+            "items": [
+                {"id": "oct-food", "date": "2026-10-10", "amount_cents": 12000, "merchant": "瑞幸咖啡", "purpose": "拿铁"},
+                {"id": "oct-sal", "date": "2026-10-15", "kind": "income", "amount_cents": 500000, "purpose": "工资"},
+                {"id": "nov-food", "date": "2026-11-10", "amount_cents": 15000, "merchant": "瑞幸咖啡", "purpose": "拿铁"},
+                {"id": "nov-sal", "date": "2026-11-15", "kind": "income", "amount_cents": 600000, "purpose": "工资"},
+            ],
+            "as_of": "2026-11-28",
+        }, self.db)
+
+        # last_month stats must use 2026-10 plan snapshot (budget 10000 -> exceeded), not 2026-11 (50000)
+        oct_stats = execute("stats", {"period": "last_month", "as_of": "2026-11-28"}, self.db)
+        self.assertEqual(oct_stats["category_budgets"][0]["budget_cents"], 10000)
+        self.assertEqual(oct_stats["category_budgets"][0]["status"], "exceeded")
+
+        # Income-only stats must not include expense budgets/insights and must compare income delta in text
+        inc_stats = execute("stats", {"period": "month", "kind": "income", "as_of": "2026-11-28", "include_text": True}, self.db)
+        self.assertEqual(inc_stats["category_budgets"], [])
+        self.assertEqual(inc_stats["insights"]["largest_expenses"], [])
+        self.assertEqual(inc_stats["insights"]["frequent_small_expenses"], [])
+        self.assertIsNone(inc_stats["insights"]["weekday_vs_weekend"])
+        self.assertIn("收入 ¥6,000.00", inc_stats["summary_text"])
+        self.assertIn("较上期 +¥1,000.00（+20.0%）", inc_stats["summary_text"])
+        self.assertNotIn("消费节奏", inc_stats["summary_text"])
+
+        # Daily granularity span guard rejects huge multi-decade daily ranges; year-1 custom does not OverflowError
+        with self.assertRaises(ValueError):
+            execute("stats", {
+                "period": "custom", "start": "2000-01-01", "end": "2026-11-28",
+                "trend_granularity": "daily", "as_of": "2026-11-28",
+            }, self.db)
+        y1 = execute("stats", {"period": "custom", "start": "0001-01-01", "end": "0001-01-10", "as_of": "2026-11-28"}, self.db)
+        self.assertIsNone(y1["period"]["comparison_start"])
+        self.assertIsNone(y1["summary"]["comparison"])
+
+        # Mid-month opening does not generate unfair comparison for the partial opening month
+        db_partial = self.tmp / "partial.sqlite3"
+        execute("set_plan", {"plan": make_plan(opening_date="2026-10-15"), "expected_revision": 0}, db_partial)
+        execute("smart_record", {
+            "items": [
+                {"id": "p1", "date": "2026-10-20", "amount_cents": 2000, "purpose": "午饭"},
+                {"id": "p2", "date": "2026-11-20", "amount_cents": 5000, "purpose": "午饭"},
+            ],
+            "as_of": "2026-11-28",
+        }, db_partial)
+        st_partial = execute("stats", {"period": "month", "as_of": "2026-11-28"}, db_partial)
+        self.assertIsNone(st_partial["summary"]["comparison"])
+
+    def test_bookkeeping_backdate_revision_receipt_dedup_badge_and_mcp_hint(self):
+        # MCP smart_record idempotentHint must be False (id is optional)
+        tools_by_name = {t["name"]: t for t in youyu_mcp.list_tools()["tools"]}
+        self.assertFalse(tools_by_name["smart_record"]["annotations"]["idempotentHint"])
+
+        # _source_badge for reviewed fallback entry must not show [待复核]
+        self.assertEqual(_source_badge("fallback", needs_review=False), "")
+        self.assertEqual(_source_badge("fallback", needs_review=True), " [待复核]")
+
+        # Backdating in bookkeeping_only mode bumps revision and updates existing snapshots
+        execute("smart_record", {
+            "item": {"id": "bk-1", "date": "2026-11-28", "amount_cents": 1500, "merchant": "瑞幸咖啡", "purpose": "拿铁"},
+            "as_of": "2026-11-28",
+        }, self.db)
+        rev1 = execute("plan", {}, self.db)["revision"]
+        execute("smart_record", {
+            "item": {"id": "bk-0", "date": "2026-10-15", "amount_cents": 2000, "merchant": "星巴克", "purpose": "美式"},
+            "as_of": "2026-11-28",
+        }, self.db)
+        env2 = execute("plan", {}, self.db)
+        self.assertEqual(env2["revision"], rev1 + 1)
+        self.assertEqual(env2["plan"]["opening_date"], "2026-10-15")
+        db_conn = open_db(self.db, write=False)
+        try:
+            snaps = list_plan_snapshots(db_conn)
+            self.assertEqual(snaps["2026-11"]["plan"]["opening_date"], "2026-10-15")
+            self.assertEqual(snaps["2026-10"]["plan"]["opening_date"], "2026-10-15")
+        finally:
+            db_conn.close()
+
+        # Batch smart_record exceeding category budget emits only one hint & no duplicate alert in text
+        execute("patch_plan", {
+            "expected_revision": env2["revision"],
+            "patch": {"set_category_budgets": {"餐饮": 3000}},
+        }, self.db)
+        batch_res = execute("smart_record", {
+            "items": [
+                {"id": "ov-1", "date": "2026-11-28", "amount_cents": 1800, "merchant": "瑞幸咖啡", "purpose": "拿铁"},
+                {"id": "ov-2", "date": "2026-11-28", "amount_cents": 1900, "merchant": "星巴克", "purpose": "美式"},
+            ],
+            "as_of": "2026-11-28",
+        }, self.db)
+        exceeded_hints = [h for h in batch_res["receipt"]["hints"] if h["code"] == "category_budget_exceeded"]
+        self.assertEqual(len(exceeded_hints), 1)
+        self.assertEqual(batch_res["summary_text"].count("超出分类预算"), 1)
+        self.assertNotIn("分类预算已超支", batch_res["summary_text"])
+
+    def test_web_malformed_headers_clickjacking_future_month_and_startup_cleanup(self):
+        execute("set_plan", {"plan": make_plan(), "expected_revision": 0}, self.db)
+        execute("smart_record", {
+            "items": [
+                {"id": "nov-1", "date": "2026-11-10", "amount_cents": 2500, "merchant": "瑞幸咖啡", "purpose": "拿铁"},
+                {"id": "dec-1", "date": "2026-12-05", "amount_cents": 9900, "merchant": "滴滴出行", "purpose": "预约车"},
+            ],
+            "as_of": "2026-11-28",
+        }, self.db)
+
+        # Malformed Host & Origin fail closed with 403 (never uncaught ValueError / 500)
+        st_host, _, _ = handle_http_request(self.db, "GET", "/api/health", headers={"Host": "[invalid"})
+        self.assertEqual(st_host, HTTPStatus.FORBIDDEN)
+        st_orig, _, _ = handle_http_request(
+            self.db, "GET", "/api/health",
+            headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:99999"},
+            runtime=WebRuntime(self.db, "127.0.0.1", 8765),
+        )
+        self.assertEqual(st_orig, HTTPStatus.FORBIDDEN)
+
+        # Future month /api/state scopes month_stats to 2026-12 (0 expense) rather than leaking November stats
+        st_fut, _, raw_fut = handle_http_request(self.db, "GET", "/api/state?month=2026-12&as_of=2026-11-28")
+        self.assertEqual(st_fut, HTTPStatus.OK)
+        fut_state = json.loads(raw_fut.decode("utf-8"))["result"]
+        self.assertEqual(fut_state["month_stats"]["period"]["start"], "2026-12-01")
+        self.assertEqual(fut_state["month_stats"]["summary"]["expense_cents"], 0)
+
+        # Without explicit as_of, requesting future month 2026-12 returns future-dated entries while balance respects cutoff
+        with mock.patch("youyu_web.date") as mock_date:
+            mock_date.today.return_value = __import__("datetime").date(2026, 11, 28)
+            st_fut2, _, raw_fut2 = handle_http_request(self.db, "GET", "/api/state?month=2026-12")
+        self.assertEqual(st_fut2, HTTPStatus.OK)
+        fut_state2 = json.loads(raw_fut2.decode("utf-8"))["result"]
+        self.assertIn("dec-1", [e["id"] for e in fut_state2["entries"]])
+        self.assertEqual(fut_state2["balance_cents"], 100000 - 2500)
+
+        # Clickjacking defense headers present on HTTP server responses
+        server = OnDemandWebServer(self.db, default_port=0, default_idle_timeout=60)
+        self.addCleanup(server.stop)
+        info = server.start(port=0, idle_timeout_seconds=60)
+        with _NO_PROXY_OPENER.open(info["url"] + "api/health", timeout=2.0) as resp:
+            self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+            self.assertEqual(resp.headers.get("Content-Security-Policy"), "frame-ancestors 'none'")
+        server.stop()
+
+        # Startup failure in _write_state_file closes bound socket cleanly (no leak)
+        srv2 = OnDemandWebServer(self.db, default_port=0, default_idle_timeout=60)
+        created_servers = []
+        orig_create = create_server
+
+        def _capture_create(*a, **kw):
+            s = orig_create(*a, **kw)
+            created_servers.append(s)
+            return s
+
+        with mock.patch("youyu_web.create_server", side_effect=_capture_create), \
+             mock.patch("youyu_web._write_state_file", side_effect=PermissionError("disk error")):
+            with self.assertRaises(PermissionError):
+                srv2.start(port=0, idle_timeout_seconds=60)
+        self.assertEqual(len(created_servers), 1)
+        self.assertEqual(created_servers[0].fileno(), -1)
+        self.assertFalse(srv2.is_running_in_process())
 
 
 if __name__ == "__main__":

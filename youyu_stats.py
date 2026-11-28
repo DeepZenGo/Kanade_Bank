@@ -43,6 +43,13 @@ def _month_end(year, month):
     return date(year, month, monthrange(year, month)[1])
 
 
+def _safe_sub_days(day, n):
+    try:
+        return day - timedelta(days=n)
+    except OverflowError:
+        return None
+
+
 def resolve_period(period, as_of, start=None, end=None):
     """Resolve preset or custom period into (start_date, end_date, comp_start, comp_end, label)."""
     if period not in PERIOD_PRESETS:
@@ -57,60 +64,79 @@ def resolve_period(period, as_of, start=None, end=None):
         if s_day > e_day:
             raise ValueError("start date must be on or before end date")
         span = (e_day - s_day).days + 1
-        c_end = s_day - timedelta(days=1)
-        c_start = c_end - timedelta(days=span - 1)
+        c_end = _safe_sub_days(s_day, 1)
+        c_start = _safe_sub_days(c_end, span - 1) if c_end is not None else None
+        if c_start is None:
+            c_end = None
         label = f"{s_day.isoformat()} ~ {e_day.isoformat()}"
     elif period == "today":
         s_day = e_day = cutoff
-        c_start = c_end = cutoff - timedelta(days=1)
+        c_start = c_end = _safe_sub_days(cutoff, 1)
         label = f"今日（{cutoff.isoformat()}）"
     elif period == "week":
-        s_day = cutoff - timedelta(days=cutoff.weekday())
+        s_day = _safe_sub_days(cutoff, cutoff.weekday()) or date(1, 1, 1)
         e_day = cutoff
-        c_start = s_day - timedelta(days=7)
-        c_end = e_day - timedelta(days=7)
+        c_start = _safe_sub_days(s_day, 7)
+        c_end = _safe_sub_days(e_day, 7) if c_start is not None else None
         label = f"本周（{s_day.isoformat()} ~ {e_day.isoformat()}）"
     elif period == "last_week":
-        this_mon = cutoff - timedelta(days=cutoff.weekday())
-        s_day = this_mon - timedelta(days=7)
-        e_day = this_mon - timedelta(days=1)
-        c_start = s_day - timedelta(days=7)
-        c_end = e_day - timedelta(days=7)
+        this_mon = _safe_sub_days(cutoff, cutoff.weekday())
+        s_day = _safe_sub_days(this_mon, 7) if this_mon is not None else None
+        e_day = _safe_sub_days(this_mon, 1) if this_mon is not None else None
+        if s_day is None or e_day is None:
+            raise ValueError("as_of date is too early for last_week period")
+        c_start = _safe_sub_days(s_day, 7)
+        c_end = _safe_sub_days(e_day, 7) if c_start is not None else None
         label = f"上周（{s_day.isoformat()} ~ {e_day.isoformat()}）"
     elif period == "month":
         s_day = date(cutoff.year, cutoff.month, 1)
         e_day = cutoff
-        prev_start = _shift_month_start(s_day, -1)
-        prev_max_day = monthrange(prev_start.year, prev_start.month)[1]
-        c_start = prev_start
-        c_end = date(prev_start.year, prev_start.month, min(cutoff.day, prev_max_day))
+        if s_day.year == 1 and s_day.month == 1:
+            c_start = c_end = None
+        else:
+            prev_start = _shift_month_start(s_day, -1)
+            prev_max_day = monthrange(prev_start.year, prev_start.month)[1]
+            c_start = prev_start
+            c_end = date(prev_start.year, prev_start.month, min(cutoff.day, prev_max_day))
         label = f"本月（{cutoff.isoformat()[:7]}，截至 {cutoff.isoformat()}）"
     elif period == "last_month":
         this_start = date(cutoff.year, cutoff.month, 1)
+        if this_start.year == 1 and this_start.month == 1:
+            raise ValueError("as_of date is too early for last_month period")
         s_day = _shift_month_start(this_start, -1)
         e_day = _month_end(s_day.year, s_day.month)
-        c_start = _shift_month_start(s_day, -1)
-        c_end = _month_end(c_start.year, c_start.month)
+        if s_day.year == 1 and s_day.month == 1:
+            c_start = c_end = None
+        else:
+            c_start = _shift_month_start(s_day, -1)
+            c_end = _month_end(c_start.year, c_start.month)
         label = f"上月（{s_day.isoformat()[:7]}）"
     elif period == "last_7d":
         e_day = cutoff
-        s_day = cutoff - timedelta(days=6)
-        c_end = s_day - timedelta(days=1)
-        c_start = c_end - timedelta(days=6)
+        s_day = _safe_sub_days(cutoff, 6) or date(1, 1, 1)
+        c_end = _safe_sub_days(s_day, 1)
+        c_start = _safe_sub_days(c_end, 6) if c_end is not None else None
+        if c_start is None:
+            c_end = None
         label = f"近 7 天（{s_day.isoformat()} ~ {e_day.isoformat()}）"
     elif period == "last_30d":
         e_day = cutoff
-        s_day = cutoff - timedelta(days=29)
-        c_end = s_day - timedelta(days=1)
-        c_start = c_end - timedelta(days=29)
+        s_day = _safe_sub_days(cutoff, 29) or date(1, 1, 1)
+        c_end = _safe_sub_days(s_day, 1)
+        c_start = _safe_sub_days(c_end, 29) if c_end is not None else None
+        if c_start is None:
+            c_end = None
         label = f"近 30 天（{s_day.isoformat()} ~ {e_day.isoformat()}）"
     else:  # year
         s_day = date(cutoff.year, 1, 1)
         e_day = cutoff
-        prev_year = cutoff.year - 1
-        prev_max = monthrange(prev_year, cutoff.month)[1]
-        c_start = date(prev_year, 1, 1)
-        c_end = date(prev_year, cutoff.month, min(cutoff.day, prev_max))
+        if cutoff.year <= 1:
+            c_start = c_end = None
+        else:
+            prev_year = cutoff.year - 1
+            prev_max = monthrange(prev_year, cutoff.month)[1]
+            c_start = date(prev_year, 1, 1)
+            c_end = date(prev_year, cutoff.month, min(cutoff.day, prev_max))
         label = f"{cutoff.year} 年（截至 {cutoff.isoformat()}）"
 
     return {
@@ -119,8 +145,8 @@ def resolve_period(period, as_of, start=None, end=None):
         "start": s_day.isoformat(),
         "end": e_day.isoformat(),
         "days_count": (e_day - s_day).days + 1,
-        "comparison_start": c_start.isoformat(),
-        "comparison_end": c_end.isoformat(),
+        "comparison_start": c_start.isoformat() if c_start is not None else None,
+        "comparison_end": c_end.isoformat() if c_end is not None else None,
     }
 
 
@@ -154,6 +180,11 @@ def _week_bucket(iso_day):
     return f"{iso_year}-W{iso_week:02d}", f"{monday.isoformat()[5:]}周"
 
 
+MAX_DAILY_TREND_DAYS = 3660
+MAX_WEEKLY_TREND_DAYS = 36600
+MAX_MONTHLY_TREND_MONTHS = 1200
+
+
 def _build_trend(rows, start_iso, end_iso, granularity):
     s_day = _parse_date(start_iso)
     e_day = _parse_date(end_iso)
@@ -167,6 +198,15 @@ def _build_trend(rows, start_iso, end_iso, granularity):
             eff = "monthly"
     else:
         eff = granularity
+
+    if eff == "daily" and span > MAX_DAILY_TREND_DAYS:
+        raise ValueError(f"daily trend granularity supports at most {MAX_DAILY_TREND_DAYS} days; use weekly or monthly")
+    if eff == "weekly" and span > MAX_WEEKLY_TREND_DAYS:
+        raise ValueError(f"weekly trend granularity supports at most {MAX_WEEKLY_TREND_DAYS} days; use monthly")
+    if eff == "monthly":
+        month_span = (e_day.year - s_day.year) * 12 + (e_day.month - s_day.month) + 1
+        if month_span > MAX_MONTHLY_TREND_MONTHS:
+            raise ValueError(f"stats date range cannot exceed {MAX_MONTHLY_TREND_MONTHS} months")
 
     buckets = {}
     order = []
@@ -193,7 +233,8 @@ def _build_trend(rows, start_iso, end_iso, granularity):
             if key not in buckets:
                 buckets[key] = {"bucket": key, "label": lbl, "expense_cents": 0, "income_cents": 0, "count": 0}
                 order.append(key)
-            cur += timedelta(days=1)
+            # Jump week-by-week after the first partial week
+            cur += timedelta(days=7 - cur.weekday())
         for r in rows:
             key, _ = _week_bucket(r["date"])
             b = buckets.get(key)
@@ -347,7 +388,11 @@ def compute_stats(
     ]
 
     cur_all = [r for r in scoped if s_iso <= r["date"] <= e_iso]
-    prev_all = [r for r in scoped if cs_iso <= r["date"] <= ce_iso]
+    prev_all = (
+        [r for r in scoped if cs_iso <= r["date"] <= ce_iso]
+        if (cs_iso is not None and ce_iso is not None)
+        else []
+    )
 
     focus_kind = "income" if kind == "income" else "expense"
     cur_focus = cur_all if kind == "all" else [r for r in cur_all if r["kind"] == kind]
@@ -371,7 +416,8 @@ def compute_stats(
     avg_per_exp = exp_total // len(cur_exp_rows) if cur_exp_rows else 0
     needs_review_count = sum(1 for r in cur_all if r.get("needs_review"))
 
-    has_comparison = bool(prev_all) or (opening_date <= ce_iso)
+    # Only report period-over-period comparison when the comparison window is fully observable
+    has_comparison = (cs_iso is not None and ce_iso is not None) and (opening_date <= cs_iso)
     comparison = None
     if has_comparison:
         comparison = {
@@ -385,13 +431,13 @@ def compute_stats(
             "income_change_percent": _pct_change(inc_total, prev_inc_total),
         }
 
-    # Resolve category budgets if single calendar month or current month preset
+    # Resolve category budgets if single calendar month and expense-oriented query
     eff_plan = month_plan_snapshot["plan"] if month_plan_snapshot else plan
     cat_budget_map = eff_plan.get("category_budgets") or {}
     same_month = s_iso[:7] == e_iso[:7]
     budget_by_cat = {}
     category_budgets_list = []
-    if same_month and cat_budget_map:
+    if focus_kind == "expense" and same_month and cat_budget_map:
         target_m = s_iso[:7]
         month_exp_rows = [
             r for r in transactions
@@ -506,63 +552,69 @@ def compute_stats(
     # Trend series
     eff_granularity, trend = _build_trend(cur_all, s_iso, e_iso, trend_granularity)
 
-    # Objective spending insights (expense-focused)
-    largest_expenses = [
-        {
-            "id": r["id"],
-            "date": r["date"],
-            "amount_cents": r["amount_cents"],
-            "category": r["category"],
-            "subcategory": r.get("subcategory", ""),
-            "merchant": r.get("merchant", ""),
-            "note": r.get("note", ""),
-        }
-        for r in sorted(cur_exp_rows, key=lambda x: (-x["amount_cents"], x["date"], x["id"]))[:5]
-    ]
+    # Objective spending insights (expense-focused; omitted for income-only stats)
+    if focus_kind == "expense":
+        largest_expenses = [
+            {
+                "id": r["id"],
+                "date": r["date"],
+                "amount_cents": r["amount_cents"],
+                "category": r["category"],
+                "subcategory": r.get("subcategory", ""),
+                "merchant": r.get("merchant", ""),
+                "note": r.get("note", ""),
+            }
+            for r in sorted(cur_exp_rows, key=lambda x: (-x["amount_cents"], x["date"], x["id"]))[:5]
+        ]
 
-    # Frequent small expenses ("latte factor": >= 3 purchases, avg <= 50 yuan)
-    small_groups = {}
-    for r in cur_exp_rows:
-        label = (r.get("merchant") or "").strip() or (
-            f"{r['category']}/{r['subcategory']}" if r.get("subcategory") else r["category"]
-        )
-        sg = small_groups.setdefault(label, {"label": label, "amount_cents": 0, "count": 0})
-        sg["amount_cents"] += r["amount_cents"]
-        sg["count"] += 1
-    frequent_small = []
-    for sg in sorted(small_groups.values(), key=lambda x: (-x["amount_cents"], -x["count"], x["label"])):
-        avg_c = sg["amount_cents"] // sg["count"]
-        if sg["count"] >= 3 and avg_c <= 5000:
-            frequent_small.append({
-                "label": sg["label"],
-                "count": sg["count"],
-                "amount_cents": sg["amount_cents"],
-                "avg_cents": avg_c,
-            })
-    frequent_small = frequent_small[:5]
+        # Frequent small expenses ("latte factor": >= 3 purchases, avg <= 50 yuan)
+        small_groups = {}
+        for r in cur_exp_rows:
+            label = (r.get("merchant") or "").strip() or (
+                f"{r['category']}/{r['subcategory']}" if r.get("subcategory") else r["category"]
+            )
+            sg = small_groups.setdefault(label, {"label": label, "amount_cents": 0, "count": 0})
+            sg["amount_cents"] += r["amount_cents"]
+            sg["count"] += 1
+        frequent_small = []
+        for sg in sorted(small_groups.values(), key=lambda x: (-x["amount_cents"], -x["count"], x["label"])):
+            avg_c = sg["amount_cents"] // sg["count"]
+            if sg["count"] >= 3 and avg_c <= 5000:
+                frequent_small.append({
+                    "label": sg["label"],
+                    "count": sg["count"],
+                    "amount_cents": sg["amount_cents"],
+                    "avg_cents": avg_c,
+                })
+        frequent_small = frequent_small[:5]
 
-    # Weekday vs Weekend comparison (meaningful when period spans >= 5 days)
-    weekday_vs_weekend = None
-    if days_count >= 5 and cur_exp_rows:
-        wd_days = we_days = 0
-        cur_d = _parse_date(s_iso)
-        end_d = _parse_date(e_iso)
-        while cur_d <= end_d:
-            if cur_d.weekday() < 5:
-                wd_days += 1
-            else:
-                we_days += 1
-            cur_d += timedelta(days=1)
-        wd_total = sum(r["amount_cents"] for r in cur_exp_rows if _parse_date(r["date"]).weekday() < 5)
-        we_total = sum(r["amount_cents"] for r in cur_exp_rows if _parse_date(r["date"]).weekday() >= 5)
-        weekday_vs_weekend = {
-            "weekday_days": wd_days,
-            "weekday_total_cents": wd_total,
-            "weekday_avg_cents": wd_total // wd_days if wd_days > 0 else 0,
-            "weekend_days": we_days,
-            "weekend_total_cents": we_total,
-            "weekend_avg_cents": we_total // we_days if we_days > 0 else 0,
-        }
+        # Weekday vs Weekend comparison in O(1) calendar math (meaningful when period spans >= 5 days)
+        weekday_vs_weekend = None
+        if days_count >= 5 and cur_exp_rows:
+            s_d = _parse_date(s_iso)
+            full_weeks, rem_days = divmod(days_count, 7)
+            wd_days = full_weeks * 5
+            we_days = full_weeks * 2
+            start_wd = s_d.weekday()
+            for offset in range(rem_days):
+                if (start_wd + offset) % 7 < 5:
+                    wd_days += 1
+                else:
+                    we_days += 1
+            wd_total = sum(r["amount_cents"] for r in cur_exp_rows if _parse_date(r["date"]).weekday() < 5)
+            we_total = sum(r["amount_cents"] for r in cur_exp_rows if _parse_date(r["date"]).weekday() >= 5)
+            weekday_vs_weekend = {
+                "weekday_days": wd_days,
+                "weekday_total_cents": wd_total,
+                "weekday_avg_cents": wd_total // wd_days if wd_days > 0 else 0,
+                "weekend_days": we_days,
+                "weekend_total_cents": we_total,
+                "weekend_avg_cents": we_total // we_days if we_days > 0 else 0,
+            }
+    else:
+        largest_expenses = []
+        frequent_small = []
+        weekday_vs_weekend = None
 
     # Category spikes (>= 30% increase AND >= 100 yuan delta vs comparison period)
     category_spikes = [
