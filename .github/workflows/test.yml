@@ -1,0 +1,43 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit & acceptance tests
+        run: python3 -m unittest discover -v
+      - name: Smoke-test Hermes skill installer (dry-run)
+        run: python3 skills/youyu-ledger/scripts/install_hermes_skill.py --dry-run
+      - name: Verify frontend DOM bindings & JS syntax
+        run: |
+          python3 - <<'PY'
+          import re, shutil, subprocess, tempfile
+          from pathlib import Path
+          html = Path("work/purchase-impact.html").read_text(encoding="utf-8")
+          s0, s1 = html.index("<script>") + 8, html.rindex("</script>")
+          markup, script = html[:s0], html[s0:s1]
+          fields = sorted(set(re.findall(r'field\("([^"]+)"\)', script)))
+          missing_f = [f for f in fields if f'data-{f}' not in markup and f'data-flow-{f}' not in markup and f'data-bridge-{f}' not in markup and f'data-decision-{f}' not in markup]
+          alls = sorted(set(re.findall(r'\ball\("([^"]+)"\)', script)))
+          missing_a = [a for a in alls if f'data-{a}' not in markup]
+          assert not missing_f and not missing_a, f"Missing DOM attrs: {missing_f} {missing_a}"
+          if shutil.which("node"):
+              with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8") as tf:
+                  tf.write(script); tf.flush()
+                  subprocess.run(["node", "--check", tf.name], check=True)
+          print(f"OK: {len(fields)} field() refs, {len(alls)} all() refs")
+          PY
