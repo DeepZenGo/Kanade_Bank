@@ -7,6 +7,7 @@ import math
 from youyu_classify import name_matches_plan_item
 from youyu_stats import evaluate_category_budgets
 from youyu_store import MAX_CENTS
+from youyu_text import fmt_yuan
 
 
 def _date(value):
@@ -850,7 +851,7 @@ def ledger_status(
                 "code": "category_budget_exceeded",
                 "level": "warning",
                 "category": cb["category"],
-                "message": f"本月「{cb['category']}」分类预算已超支（已花 ¥{cb['spent_cents'] / 100:,.2f} / ¥{cb['budget_cents'] / 100:,.2f}）。",
+                "message": f"本月「{cb['category']}」分类预算已超支（已花 {fmt_yuan(cb['spent_cents'])} / {fmt_yuan(cb['budget_cents'])}）。",
             })
         elif cb["status"] == "warning":
             alerts.append({
@@ -913,7 +914,7 @@ def ledger_status(
     }
 
 
-def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
+def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False, dup_index=None):
     hints = []
     if idempotent_replay:
         hints.append({
@@ -925,9 +926,10 @@ def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
         return hints
 
     tx_merchant_low = (tx.get("merchant") or "").strip().lower()
+    candidates = dup_index.get((tx["date"], tx["kind"], tx["amount_cents"]), ()) if dup_index is not None else all_rows
     dups = [
         r["id"]
-        for r in all_rows
+        for r in candidates
         if r["id"] != tx["id"]
         and r["date"] == tx["date"]
         and r["kind"] == tx["kind"]
@@ -964,8 +966,8 @@ def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
                         "transaction_id": tx["id"],
                         "category": cb["category"],
                         "message": (
-                            f"本月「{cb['category']}」已花 ¥{cb['spent_cents'] / 100:,.2f}，"
-                            f"超出分类预算 ¥{cb['budget_cents'] / 100:,.2f}（超支 ¥{cb['over_cents'] / 100:,.2f}）。"
+                            f"本月「{cb['category']}」已花 {fmt_yuan(cb['spent_cents'])}，"
+                            f"超出分类预算 {fmt_yuan(cb['budget_cents'])}（超支 {fmt_yuan(cb['over_cents'])}）。"
                         ),
                     })
                 elif cb["status"] == "warning":
@@ -976,7 +978,7 @@ def _tx_hints(tx, all_rows, plan, month_report, *, idempotent_replay=False):
                         "category": cb["category"],
                         "message": (
                             f"本月「{cb['category']}」分类预算已使用 {cb['usage_percent']:.1f}%"
-                            f"（剩余 ¥{cb['remaining_cents'] / 100:,.2f}）。"
+                            f"（剩余 {fmt_yuan(cb['remaining_cents'])}）。"
                         ),
                     })
                 break
@@ -1078,6 +1080,10 @@ def build_action_receipt(
         return month_reports_cache[tx_month]
 
     month_reports_cache = {}
+    dup_index = {}
+    if action in ("record", "record_batch", "smart_record", "correct") and tx_list:
+        for r in transactions:
+            dup_index.setdefault((r["date"], r["kind"], r["amount_cents"]), []).append(r)
     seen_cat_months = set()
     seen_budget_hints = set()
     for item in tx_list:
@@ -1091,6 +1097,7 @@ def build_action_receipt(
                 plan,
                 mrep,
                 idempotent_replay=item["idempotent_replay"],
+                dup_index=dup_index,
             ):
                 if h["code"] in ("category_budget_exceeded", "category_budget_high"):
                     bkey = (h["code"], h.get("category"), tx_month)

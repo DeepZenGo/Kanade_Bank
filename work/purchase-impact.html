@@ -1551,10 +1551,15 @@ function setupFixedEditor(root, {onInput, onCommit}) {
     element("[data-cost-history]").hidden = !removed;
     element("[data-cost-message]").textContent = removed ? "已移除「" + (removed.item.name.trim() || "未命名开支") + "」。" : "";
   }
+  function parseExactCents(raw) {
+    const s = String(raw ?? "").trim();
+    if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(s)) return null;
+    const [yuan, fraction = ""] = s.split(".");
+    const cents = Number(yuan || "0") * 100 + Number(fraction.padEnd(2, "0"));
+    return Number.isSafeInteger(cents) && Number.isSafeInteger(cents * 1000) ? cents : null;
+  }
   function validate(row) {
-    const raw = row.amount.value.trim();
-    const valid = /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(raw) &&
-      Number.isSafeInteger(Math.round(Number(raw)*100)*1000);
+    const valid = parseExactCents(row.amount.value) !== null;
     row.amount.setAttribute("aria-invalid",String(!valid));
     row.error.hidden = valid;
   }
@@ -2290,8 +2295,9 @@ function setupOneOffEditor(root, {defaultMonth, onInput, onCommit}) {
   function parseCents(raw) {
     const s = raw.trim();
     if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(s)) return null;
-    const cents = Math.round(Number(s) * 100);
-    return Number.isSafeInteger(cents * 1000) ? cents : null;
+    const [yuan, fraction = ""] = s.split(".");
+    const cents = Number(yuan || "0") * 100 + Number(fraction.padEnd(2, "0"));
+    return Number.isSafeInteger(cents) && Number.isSafeInteger(cents * 1000) ? cents : null;
   }
   function validate(row) {
     const badMonth = !isValidMonth(row.month.value.trim());
@@ -2396,8 +2402,9 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
   function parseCents(raw) {
     const s = raw.trim();
     if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(s)) return null;
-    const cents = Math.round(Number(s) * 100);
-    return Number.isSafeInteger(cents * 1000) ? cents : null;
+    const [yuan, fraction = ""] = s.split(".");
+    const cents = Number(yuan || "0") * 100 + Number(fraction.padEnd(2, "0"));
+    return Number.isSafeInteger(cents) && Number.isSafeInteger(cents * 1000) ? cents : null;
   }
   function validateAll() {
     const counts = new Map();
@@ -2803,9 +2810,16 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
   loadLocalLedger();
 
   function amountInCents(raw, signed = false) {
+    const s = String(raw ?? "").trim();
     const pattern = signed ? /^-?(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/ : /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/;
-    const cents = Math.round(Number(raw) * 100);
-    return pattern.test(raw) && Number.isSafeInteger(cents * 1000) ? cents : null;
+    if (!pattern.test(s)) return null;
+    const neg = s.startsWith("-");
+    const unsigned = neg ? s.slice(1) : s;
+    const [yuan, fraction = ""] = unsigned.split(".");
+    const mag = Number(yuan || "0") * 100 + Number(fraction.padEnd(2, "0"));
+    if (!Number.isSafeInteger(mag) || !Number.isSafeInteger(mag * 1000)) return null;
+    if (mag === 0) return 0;
+    return neg ? -mag : mag;
   }
   function parseMoney(input, signed = false) {
     const cents = amountInCents(input.value.trim(), signed);
@@ -4168,23 +4182,41 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     input.addEventListener("change", commitPlan);
   });
 
+  let balanceSaving = false;
+  let pendingQuickRecId = null;
+  let pendingQuickRecKey = "";
+  const updateBalanceBtn = field("update-balance");
+
   async function confirmBalance() {
+    if (balanceSaving) return;
     const amount = parseMoney(balanceInput, true);
     if (amount === null) {field("balance-status").textContent = "请填写有效余额，最多保留两位小数。"; return;}
     if (isLiveServer && liveState?.initialized) {
+      const reqKey = currentRefDay + "|" + amount;
+      if (!pendingQuickRecId || pendingQuickRecKey !== reqKey) {
+        pendingQuickRecId = newStableId("rec");
+        pendingQuickRecKey = reqKey;
+      }
+      balanceSaving = true;
+      updateBalanceBtn.disabled = true;
       try {
         await apiAction("reconcile", {
           adjustment: {
-            id: newStableId("rec"),
+            id: pendingQuickRecId,
             date: currentRefDay,
             actual_balance_cents: amount,
             note: "首页余额核对"
           }
         });
+        pendingQuickRecId = null;
+        pendingQuickRecKey = "";
         await refreshLiveState();
         field("balance-status").textContent = "余额已核对并记录可追溯调整，不计入收支。";
       } catch (err) {
         field("balance-status").textContent = "余额核对失败：" + err.message;
+      } finally {
+        balanceSaving = false;
+        updateBalanceBtn.disabled = false;
       }
       return;
     }
@@ -4193,7 +4225,7 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     field("balance-status").textContent = persisted ? "余额已确认，预测已更新。" : "余额已确认，当前预览仅在本次打开期间保留。";
     render();
   }
-  field("update-balance").addEventListener("click", confirmBalance);
+  updateBalanceBtn.addEventListener("click", confirmBalance);
   balanceInput.addEventListener("keydown", event => {if (event.key === "Enter") {event.preventDefault(); confirmBalance();}});
 
   // Transaction dialog ("记一笔" / "买了，记这一笔" / "确认已付" / "修改")
@@ -4484,18 +4516,31 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
   const recDialog = root.querySelector("#yu-reconcile-dialog");
   const recForm = field("reconcile-form");
   const recDate = field("rec-date"), recBalance = field("rec-balance"), recNote = field("rec-note"), recErr = field("rec-error");
+  const recSubmitBtn = recForm.querySelector('button[type="submit"]');
+  let recSaving = false;
+  let pendingDialogRecId = null;
+  let pendingDialogRecKey = "";
   field("open-reconcile").addEventListener("click", () => {
     recDate.value = currentRefDay;
     recBalance.value = String(confirmed / 100);
     recNote.value = "";
     recErr.hidden = true;
+    pendingDialogRecId = newStableId("rec");
+    pendingDialogRecKey = "";
+    recSaving = false;
+    if (recSubmitBtn) recSubmitBtn.disabled = false;
     recDialog.returnValue = "";
     recDialog.showModal();
     recBalance.focus();
   });
-  recDialog.addEventListener("close", () => {recDialog.returnValue = "";});
+  recDialog.addEventListener("close", () => {
+    recDialog.returnValue = "";
+    pendingDialogRecId = null;
+    pendingDialogRecKey = "";
+  });
   recForm.addEventListener("submit", async event => {
     event.preventDefault();
+    if (recSaving) return;
     const d = recDate.value.trim();
     const targetCents = amountInCents(recBalance.value.trim(), true);
     if (!isoDay(d) || targetCents === null) {
@@ -4503,18 +4548,26 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
       recErr.hidden = false;
       return;
     }
+    const noteText = recNote.value.trim();
+    const reqKey = d + "|" + targetCents + "|" + noteText;
+    if (!pendingDialogRecId || (pendingDialogRecKey && pendingDialogRecKey !== reqKey)) {
+      pendingDialogRecId = newStableId("rec");
+    }
+    pendingDialogRecKey = reqKey;
+    recSaving = true;
+    if (recSubmitBtn) recSubmitBtn.disabled = true;
     try {
       if (isLiveServer && liveState?.initialized) {
         await apiAction("reconcile", {
-          adjustment: {id: newStableId("rec"), date: d, actual_balance_cents: targetCents, note: recNote.value.trim()}
+          adjustment: {id: pendingDialogRecId, date: d, actual_balance_cents: targetCents, note: noteText}
         });
         await refreshLiveState(activeLedgerMonth);
       } else {
         if (d < openingDate) openingDate = d;
         const delta = targetCents - confirmed;
         localAdjustments.push({
-          id: newStableId("rec"), date: d, delta_cents: delta,
-          target_balance_cents: targetCents, note: recNote.value.trim()
+          id: pendingDialogRecId, date: d, delta_cents: delta,
+          target_balance_cents: targetCents, note: noteText
         });
         confirmed = targetCents;
         balanceInput.value = String(confirmed / 100);
@@ -4527,6 +4580,9 @@ function setupIncomeOverrideEditor(root, {defaultMonth, onInput, onCommit}) {
     } catch (err) {
       recErr.textContent = err.message;
       recErr.hidden = false;
+    } finally {
+      recSaving = false;
+      if (recSubmitBtn) recSubmitBtn.disabled = false;
     }
   });
 

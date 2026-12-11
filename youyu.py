@@ -1,6 +1,7 @@
 """Youyu local ledger API. CLI, MCP, and local web server share execute() and its schemas."""
 
 import argparse
+from calendar import monthrange
 from contextlib import closing
 from datetime import date
 import errno
@@ -45,6 +46,7 @@ from youyu_store import (
     import_bundle,
     list_adjustments,
     list_category_rules,
+    list_distinct_categories,
     list_plan_snapshots,
     list_transactions,
     open_db,
@@ -54,6 +56,7 @@ from youyu_store import (
     put_transactions_batch,
     reconcile_balance_with_meta,
     replace_transaction_with_meta,
+    resolve_month_snapshot,
     upsert_category_rule,
     validate_adjustment,
     validate_adjustment_record,
@@ -534,7 +537,10 @@ def write_view(output, snapshot):
 
 
 def _resolve_month_snapshot(db, month):
-    snapshots = list_plan_snapshots(db)
+    return resolve_month_snapshot(db, month)
+
+
+def _snapshot_from_map(snapshots, month):
     if not snapshots:
         return None
     latest_month = max(snapshots.keys())
@@ -569,33 +575,39 @@ def _build_receipt_envelope(
     learned_rule=None,
     auto_initialized_plan=False,
 ):
-    envelope = get_plan(db)
-    plan = envelope["plan"]
-    if as_of is not None:
-        cutoff = as_of
-    else:
-        today_str = date.today().isoformat()
-        cutoff = max(today_str, fallback_min_date) if fallback_min_date else today_str
-    rows = list_transactions(db)
-    adjs = list_adjustments(db)
-    snap = _resolve_month_snapshot(db, cutoff[:7])
-    receipt = build_action_receipt(
-        action,
-        plan,
-        rows,
-        adjs,
-        cutoff,
-        target_tx=target_tx,
-        target_tx_items=target_tx_items,
-        target_adjustment=target_adjustment,
-        plan_revision=envelope["revision"],
-        month_plan_snapshot=snap,
-        snapshot_resolver=lambda m: _resolve_month_snapshot(db, m),
-        idempotent_replay=idempotent_replay,
-        changed_fields=changed_fields,
-        learned_rule=learned_rule,
-        auto_initialized_plan=auto_initialized_plan,
-    )
+    db.execute("BEGIN")
+    try:
+        envelope = get_plan(db)
+        plan = envelope["plan"]
+        if as_of is not None:
+            cutoff = as_of
+        else:
+            today_str = date.today().isoformat()
+            cutoff = max(today_str, fallback_min_date) if fallback_min_date else today_str
+        rows = list_transactions(db)
+        adjs = list_adjustments(db)
+        snapshots = list_plan_snapshots(db)
+        snap = _snapshot_from_map(snapshots, cutoff[:7])
+        receipt = build_action_receipt(
+            action,
+            plan,
+            rows,
+            adjs,
+            cutoff,
+            target_tx=target_tx,
+            target_tx_items=target_tx_items,
+            target_adjustment=target_adjustment,
+            plan_revision=envelope["revision"],
+            month_plan_snapshot=snap,
+            snapshot_resolver=lambda m: _snapshot_from_map(snapshots, m),
+            idempotent_replay=idempotent_replay,
+            changed_fields=changed_fields,
+            learned_rule=learned_rule,
+            auto_initialized_plan=auto_initialized_plan,
+        )
+    finally:
+        if db.in_transaction:
+            db.rollback()
     out = {"action": action, **payload_fields, "idempotent_replay": idempotent_replay, "receipt": receipt}
     out["summary_text"] = render_receipt(out, mode=receipt_mode)
     return out
@@ -643,11 +655,7 @@ def execute(action, params, db_path=None):
         if dest.is_file():
             with closing(open_db(dest, write=False)) as db:
                 db.execute("BEGIN")
-                rows = list_transactions(db)
-                known = {
-                    "expense": sorted({r["category"] for r in rows if r["kind"] == "expense"}),
-                    "income": sorted({r["category"] for r in rows if r["kind"] == "income"}),
-                }
+                known = list_distinct_categories(db)
                 rules = list_category_rules(db, kind=req_kind)
                 env = get_plan(db)
                 if env["plan"] is not None:
@@ -678,7 +686,9 @@ def execute(action, params, db_path=None):
                     tx_month = prepared["date"][:7]
                     snap = _resolve_month_snapshot(db, tx_month)
                     eff_plan = snap["plan"] if snap else env["plan"]
-                    month_rows = [r for r in list_transactions(db) if r["date"].startswith(tx_month)]
+                    y_num, m_num = int(tx_month[:4]), int(tx_month[5:7])
+                    m_end = f"{tx_month}-{monthrange(y_num, m_num)[1]:02d}"
+                    month_rows = list_transactions(db, start=f"{tx_month}-01", end=m_end)
                     pending_fixed, pending_one_offs = _pending_plan_items_for_month(eff_plan, month_rows, tx_month)
         preview = classify_transaction(
             prepared,
@@ -710,8 +720,11 @@ def execute(action, params, db_path=None):
                 if params.get("include_text"):
                     st_out["summary_text"] = render_stats(st_out)
                 return st_out
-            rows = list_transactions(db)
             pinfo = resolve_period(period, cutoff, start=start_arg, end=end_arg)
+            month_floor = f"{pinfo['start'][:7]}-01"
+            needed_start = min(d for d in (pinfo["start"], pinfo["comparison_start"], month_floor) if d is not None)
+            needed_end = max(d for d in (pinfo["end"], pinfo["comparison_end"], cutoff) if d is not None)
+            rows = list_transactions(db, start=needed_start, end=needed_end)
             snap = _resolve_month_snapshot(db, pinfo["start"][:7])
             st_out = compute_stats(
                 env["plan"],
@@ -867,240 +880,274 @@ def execute(action, params, db_path=None):
         or action == "import_backup"
         or (action in ("smart_record", "record", "record_batch") and auto_init_flag)
     )
-    if write and not Path(db_path).expanduser().is_file() and not can_create:
+    dest = Path(db_path).expanduser().resolve()
+    existed_before = dest.is_file()
+    if write and not existed_before and not can_create:
         raise ValueError("ledger not found; initialize a plan with expected_revision 0 first")
-    with closing(open_db(db_path, write=write)) as db:
-        if action == "set_plan":
-            saved = put_plan(db, params["plan"], params["expected_revision"],
-                             effective_month=params.get("effective_month"))
-            if receipt_mode == "none":
-                return saved
-            return _build_receipt_envelope(
-                db,
-                "set_plan",
-                {"revision": saved["revision"], "plan": saved["plan"]},
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=saved["plan"]["opening_date"],
-            )
-        if action == "patch_plan":
-            saved = patch_plan(db, params["patch"], params["expected_revision"],
-                               effective_month=params.get("effective_month"))
-            if receipt_mode == "none":
-                return saved
-            return _build_receipt_envelope(
-                db,
-                "patch_plan",
-                {"revision": saved["revision"], "plan": saved["plan"], "changed_fields": saved["changed_fields"]},
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=saved["plan"]["opening_date"],
-                changed_fields=saved["changed_fields"],
-            )
-        if action == "record":
-            tx, replay = put_transaction_with_meta(db, params["transaction"], auto_init=auto_init_flag)
-            if receipt_mode == "none":
-                return tx
-            return _build_receipt_envelope(
-                db,
-                "record",
-                {"transaction": tx},
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=tx["date"],
-                target_tx=tx,
-                idempotent_replay=replay,
-            )
-        if action == "record_batch":
-            items = put_transactions_batch(db, params["transactions"], auto_init=auto_init_flag)
-            if receipt_mode == "none":
-                return {"items": items, "count": len(items)}
-            latest_date = max(it["transaction"]["date"] for it in items)
-            all_replayed = all(it["idempotent_replay"] for it in items)
-            return _build_receipt_envelope(
-                db,
-                "record_batch",
-                {"items": items, "count": len(items)},
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=latest_date,
-                target_tx_items=items,
-                idempotent_replay=all_replayed,
-            )
-        if action == "smart_record":
-            default_smart_date = as_of_arg or date.today().isoformat()
-            raw_items = [params["item"]] if "item" in params else params["items"]
-            booked = book_smart_transactions(
-                db,
-                raw_items,
-                default_date=default_smart_date,
-                auto_init=auto_init_flag,
-            )
-            items = booked["items"]
-            auto_inited = booked["auto_initialized_plan"]
-            payload = {
-                "items": items,
-                "count": len(items),
-                "auto_initialized_plan": auto_inited,
-            }
-            if len(items) == 1:
-                payload["transaction"] = items[0]["transaction"]
-                payload["classification"] = items[0]["classification"]
-            if receipt_mode == "none":
-                return payload
-            latest_date = max(it["transaction"]["date"] for it in items)
-            all_replayed = all(it["idempotent_replay"] for it in items)
-            return _build_receipt_envelope(
-                db,
-                "smart_record",
-                payload,
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=latest_date,
-                target_tx=items[0]["transaction"] if len(items) == 1 else None,
-                target_tx_items=items if len(items) > 1 else None,
-                idempotent_replay=all_replayed,
-                auto_initialized_plan=auto_inited,
-            )
-        if action == "correct":
-            tx, learned_rule = replace_transaction_with_meta(
-                db,
-                params["replacement"],
-                params["expected_original"],
-                learn_rule=params.get("learn_rule"),
-            )
-            if receipt_mode == "none":
+    ref_month = as_of_arg[:7] if as_of_arg else None
+    try:
+        with closing(open_db(db_path, write=write)) as db:
+            if action == "set_plan":
+                saved = put_plan(
+                    db,
+                    params["plan"],
+                    params["expected_revision"],
+                    effective_month=params.get("effective_month"),
+                    reference_month=ref_month,
+                )
+                if receipt_mode == "none":
+                    return saved
+                return _build_receipt_envelope(
+                    db,
+                    "set_plan",
+                    {"revision": saved["revision"], "plan": saved["plan"]},
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=saved["plan"]["opening_date"],
+                )
+            if action == "patch_plan":
+                saved = patch_plan(
+                    db,
+                    params["patch"],
+                    params["expected_revision"],
+                    effective_month=params.get("effective_month"),
+                    reference_month=ref_month,
+                )
+                if receipt_mode == "none":
+                    return saved
+                return _build_receipt_envelope(
+                    db,
+                    "patch_plan",
+                    {"revision": saved["revision"], "plan": saved["plan"], "changed_fields": saved["changed_fields"]},
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=saved["plan"]["opening_date"],
+                    changed_fields=saved["changed_fields"],
+                )
+            if action == "record":
+                tx, replay = put_transaction_with_meta(db, params["transaction"], auto_init=auto_init_flag)
+                if receipt_mode == "none":
+                    return tx
+                return _build_receipt_envelope(
+                    db,
+                    "record",
+                    {"transaction": tx},
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=tx["date"],
+                    target_tx=tx,
+                    idempotent_replay=replay,
+                )
+            if action == "record_batch":
+                items = put_transactions_batch(db, params["transactions"], auto_init=auto_init_flag)
+                if receipt_mode == "none":
+                    return {"items": items, "count": len(items)}
+                latest_date = max(it["transaction"]["date"] for it in items)
+                all_replayed = all(it["idempotent_replay"] for it in items)
+                return _build_receipt_envelope(
+                    db,
+                    "record_batch",
+                    {"items": items, "count": len(items)},
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=latest_date,
+                    target_tx_items=items,
+                    idempotent_replay=all_replayed,
+                )
+            if action == "smart_record":
+                default_smart_date = as_of_arg or date.today().isoformat()
+                raw_items = [params["item"]] if "item" in params else params["items"]
+                booked = book_smart_transactions(
+                    db,
+                    raw_items,
+                    default_date=default_smart_date,
+                    auto_init=auto_init_flag,
+                )
+                items = booked["items"]
+                auto_inited = booked["auto_initialized_plan"]
+                payload = {
+                    "items": items,
+                    "count": len(items),
+                    "auto_initialized_plan": auto_inited,
+                }
+                if len(items) == 1:
+                    payload["transaction"] = items[0]["transaction"]
+                    payload["classification"] = items[0]["classification"]
+                if receipt_mode == "none":
+                    return payload
+                latest_date = max(it["transaction"]["date"] for it in items)
+                all_replayed = all(it["idempotent_replay"] for it in items)
+                return _build_receipt_envelope(
+                    db,
+                    "smart_record",
+                    payload,
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=latest_date,
+                    target_tx=items[0]["transaction"] if len(items) == 1 else None,
+                    target_tx_items=items if len(items) > 1 else None,
+                    idempotent_replay=all_replayed,
+                    auto_initialized_plan=auto_inited,
+                )
+            if action == "correct":
+                tx, learned_rule = replace_transaction_with_meta(
+                    db,
+                    params["replacement"],
+                    params["expected_original"],
+                    learn_rule=params.get("learn_rule"),
+                )
+                if receipt_mode == "none":
+                    if learned_rule is not None:
+                        return {"transaction": tx, "learned_rule": learned_rule}
+                    return tx
+                extra_fields = {"transaction": tx}
                 if learned_rule is not None:
-                    return {"transaction": tx, "learned_rule": learned_rule}
-                return tx
-            extra_fields = {"transaction": tx}
-            if learned_rule is not None:
-                extra_fields["learned_rule"] = learned_rule
-            return _build_receipt_envelope(
-                db,
-                "correct",
-                extra_fields,
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=tx["date"],
-                target_tx=tx,
-                learned_rule=learned_rule,
-            )
-        if action == "delete":
-            deleted = delete_transaction(db, params["expected_original"])
-            if receipt_mode == "none":
-                return deleted
-            return _build_receipt_envelope(
-                db,
-                "delete",
-                {"deleted": deleted},
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=deleted["date"],
-                target_tx=deleted,
-            )
-        if action == "reconcile":
-            adj, replay = reconcile_balance_with_meta(db, params["adjustment"])
-            if receipt_mode == "none":
-                return adj
-            return _build_receipt_envelope(
-                db,
-                "reconcile",
-                {"adjustment": adj},
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=adj["date"],
-                target_adjustment=adj,
-                idempotent_replay=replay,
-            )
-        if action == "delete_adjustment":
-            deleted = delete_adjustment(db, params["expected_original"])
-            if receipt_mode == "none":
-                return deleted
-            return _build_receipt_envelope(
-                db,
-                "delete_adjustment",
-                {"deleted": deleted},
-                receipt_mode,
-                as_of=as_of_arg,
-                fallback_min_date=deleted["date"],
-                target_adjustment=deleted,
-            )
-        if action == "import_backup":
-            return import_bundle(db, params["bundle"], replace=params.get("replace", False))
+                    extra_fields["learned_rule"] = learned_rule
+                return _build_receipt_envelope(
+                    db,
+                    "correct",
+                    extra_fields,
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=tx["date"],
+                    target_tx=tx,
+                    learned_rule=learned_rule,
+                )
+            if action == "delete":
+                deleted = delete_transaction(db, params["expected_original"])
+                if receipt_mode == "none":
+                    return deleted
+                return _build_receipt_envelope(
+                    db,
+                    "delete",
+                    {"deleted": deleted},
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=deleted["date"],
+                    target_tx=deleted,
+                )
+            if action == "reconcile":
+                adj, replay = reconcile_balance_with_meta(db, params["adjustment"])
+                if receipt_mode == "none":
+                    return adj
+                return _build_receipt_envelope(
+                    db,
+                    "reconcile",
+                    {"adjustment": adj},
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=adj["date"],
+                    target_adjustment=adj,
+                    idempotent_replay=replay,
+                )
+            if action == "delete_adjustment":
+                deleted = delete_adjustment(db, params["expected_original"])
+                if receipt_mode == "none":
+                    return deleted
+                return _build_receipt_envelope(
+                    db,
+                    "delete_adjustment",
+                    {"deleted": deleted},
+                    receipt_mode,
+                    as_of=as_of_arg,
+                    fallback_min_date=deleted["date"],
+                    target_adjustment=deleted,
+                )
+            if action == "import_backup":
+                return import_bundle(db, params["bundle"], replace=params.get("replace", False))
 
-        db.execute("BEGIN")
-        envelope = get_plan(db)
-        if action == "plan":
-            return envelope
-        if action == "export_backup":
-            return export_bundle(db)
-        plan = envelope["plan"]
-        if plan is None:
-            raise ValueError("no plan has been initialized")
-        if action == "entries":
-            return list_transactions(
-                db,
-                params.get("start"),
-                params.get("end"),
-                kind=params.get("kind"),
-                category=params.get("category"),
-                subcategory=params.get("subcategory"),
-                merchant=params.get("merchant"),
-                tag=params.get("tag"),
-                payment_method=params.get("payment_method"),
-                needs_review=params.get("needs_review"),
-                min_amount_cents=params.get("min_amount_cents"),
-                max_amount_cents=params.get("max_amount_cents"),
-                keyword=params.get("keyword"),
-                limit=params.get("limit"),
-                order=params.get("order", "asc"),
-            )
-        if action == "adjustments":
-            return list_adjustments(db, params.get("start"), params.get("end"))
+            db.execute("BEGIN")
+            envelope = get_plan(db)
+            if action == "plan":
+                return envelope
+            if action == "export_backup":
+                return export_bundle(db)
+            plan = envelope["plan"]
+            if plan is None:
+                raise ValueError("no plan has been initialized")
+            if action == "entries":
+                return list_transactions(
+                    db,
+                    params.get("start"),
+                    params.get("end"),
+                    kind=params.get("kind"),
+                    category=params.get("category"),
+                    subcategory=params.get("subcategory"),
+                    merchant=params.get("merchant"),
+                    tag=params.get("tag"),
+                    payment_method=params.get("payment_method"),
+                    needs_review=params.get("needs_review"),
+                    min_amount_cents=params.get("min_amount_cents"),
+                    max_amount_cents=params.get("max_amount_cents"),
+                    keyword=params.get("keyword"),
+                    limit=params.get("limit"),
+                    order=params.get("order", "asc"),
+                )
+            if action == "adjustments":
+                return list_adjustments(db, params.get("start"), params.get("end"))
 
-        cutoff = params.get("as_of", date.today().isoformat())
-        rows = list_transactions(db, end=cutoff)
-        adjs = list_adjustments(db, end=cutoff)
-        if action == "simulate":
-            sim = simulate(
-                plan,
-                rows,
-                cutoff,
-                params["price_cents"],
-                params.get("monthly_extra_cents", params["price_cents"]),
-                params.get("horizon_months", 12),
-                adjustments=adjs,
-                annual_return_percent=params.get("annual_return_percent"),
-                include_daily_budget=params.get("include_daily_budget", False),
-                goal_deadline_month=params.get("goal_deadline_month"),
-            )
-            if params.get("include_text"):
-                sim["summary_text"] = render_simulate(sim)
-            return sim
-        target_month = params.get("month", cutoff[:7])
-        snap = _resolve_month_snapshot(db, target_month)
-        report = monthly_report(plan, rows, target_month, cutoff, adjustments=adjs, month_plan_snapshot=snap)
-        report["plan_revision"] = envelope["revision"]
-        if action == "report":
-            if params.get("include_text"):
-                report["summary_text"] = render_report(report)
-            return report
-        # The report can concern an older month; the simulator starts from today's chosen cutoff.
-        basis = monthly_report(plan, rows, cutoff[:7], cutoff, adjustments=adjs)["actual"]
-        if basis["closing_balance_cents"] is None:
-            raise ValueError("cannot render a balance before the ledger opening date")
-        month_entries = [r for r in rows if r["date"].startswith(target_month)]
-        month_adjustments = [a for a in adjs if a["date"].startswith(target_month)]
-        snapshot = {
-            "plan": plan,
-            "as_of": cutoff,
-            "balance_cents": basis["closing_balance_cents"],
-            "actual_report": report,
-            "entries": month_entries,
-            "adjustments": month_adjustments,
-        }
-    return write_view(params["output"], snapshot)
+            cutoff = params.get("as_of", date.today().isoformat())
+            rows = list_transactions(db, end=cutoff)
+            adjs = list_adjustments(db, end=cutoff)
+            if action == "simulate":
+                sim = simulate(
+                    plan,
+                    rows,
+                    cutoff,
+                    params["price_cents"],
+                    params.get("monthly_extra_cents", params["price_cents"]),
+                    params.get("horizon_months", 12),
+                    adjustments=adjs,
+                    annual_return_percent=params.get("annual_return_percent"),
+                    include_daily_budget=params.get("include_daily_budget", False),
+                    goal_deadline_month=params.get("goal_deadline_month"),
+                )
+                if params.get("include_text"):
+                    sim["summary_text"] = render_simulate(sim)
+                return sim
+            target_month = params.get("month", cutoff[:7])
+            snap = _resolve_month_snapshot(db, target_month)
+            report = monthly_report(plan, rows, target_month, cutoff, adjustments=adjs, month_plan_snapshot=snap)
+            report["plan_revision"] = envelope["revision"]
+            if action == "report":
+                if params.get("include_text"):
+                    report["summary_text"] = render_report(report)
+                return report
+            # The report can concern an older month; the simulator starts from today's chosen cutoff.
+            basis = monthly_report(plan, rows, cutoff[:7], cutoff, adjustments=adjs)["actual"]
+            if basis["closing_balance_cents"] is None:
+                raise ValueError("cannot render a balance before the ledger opening date")
+            month_entries = [r for r in rows if r["date"].startswith(target_month)]
+            month_adjustments = [a for a in adjs if a["date"].startswith(target_month)]
+            snapshot = {
+                "plan": plan,
+                "as_of": cutoff,
+                "balance_cents": basis["closing_balance_cents"],
+                "actual_report": report,
+                "entries": month_entries,
+                "adjustments": month_adjustments,
+            }
+        return write_view(params["output"], snapshot)
+    except BaseException:
+        if write and not existed_before and dest.is_file():
+            try:
+                is_empty = False
+                with closing(sqlite3.connect(str(dest), timeout=2)) as chk:
+                    has_plan = chk.execute("SELECT 1 FROM plan LIMIT 1").fetchone() is not None
+                    has_tx = chk.execute("SELECT 1 FROM transactions LIMIT 1").fetchone() is not None
+                    has_rules = chk.execute("SELECT 1 FROM category_rules LIMIT 1").fetchone() is not None
+                    is_empty = not (has_plan or has_tx or has_rules)
+                if is_empty:
+                    dest.unlink(missing_ok=True)
+                    Path(str(dest) + "-wal").unlink(missing_ok=True)
+                    Path(str(dest) + "-shm").unlink(missing_ok=True)
+            except (OSError, sqlite3.Error):
+                pass
+        raise
+
+
+def _reject_nonfinite(token):
+    raise ValueError(f"Invalid JSON number: {token}")
 
 
 def read_json(path):
@@ -1112,9 +1159,9 @@ def read_json(path):
             result[key] = value
         return result
     if path == "-":
-        return json.load(sys.stdin, object_pairs_hook=unique)
+        return json.load(sys.stdin, object_pairs_hook=unique, parse_constant=_reject_nonfinite)
     with open(path, encoding="utf-8") as stream:
-        return json.load(stream, object_pairs_hook=unique)
+        return json.load(stream, object_pairs_hook=unique, parse_constant=_reject_nonfinite)
 
 
 def cli(argv=None):

@@ -7,6 +7,8 @@ accumulation drift and zero third-party dependencies).
 from calendar import monthrange
 from datetime import date, timedelta
 
+from youyu_classify import normalize_category
+
 
 PERIOD_PRESETS = (
     "today",
@@ -273,7 +275,8 @@ def evaluate_category_budgets(category_budgets, month_rows):
     for row in month_rows:
         if row["kind"] != "expense":
             continue
-        spent_by_cat[row["category"]] = spent_by_cat.get(row["category"], 0) + row["amount_cents"]
+        norm_cat, _, _ = normalize_category("expense", row["category"])
+        spent_by_cat[norm_cat] = spent_by_cat.get(norm_cat, 0) + row["amount_cents"]
 
     items = []
     for cat, budget_cents in sorted(category_budgets.items()):
@@ -601,8 +604,13 @@ def compute_stats(
                     wd_days += 1
                 else:
                     we_days += 1
-            wd_total = sum(r["amount_cents"] for r in cur_exp_rows if _parse_date(r["date"]).weekday() < 5)
-            we_total = sum(r["amount_cents"] for r in cur_exp_rows if _parse_date(r["date"]).weekday() >= 5)
+            wd_total = 0
+            we_total = 0
+            for r in cur_exp_rows:
+                if _parse_date(r["date"]).weekday() < 5:
+                    wd_total += r["amount_cents"]
+                else:
+                    we_total += r["amount_cents"]
             weekday_vs_weekend = {
                 "weekday_days": wd_days,
                 "weekday_total_cents": wd_total,

@@ -20,7 +20,7 @@ import urllib.request
 from youyu import ROOT, execute, render_app_html
 import youyu_classify
 import youyu_mcp
-from youyu_store import list_plan_snapshots, open_db
+from youyu_store import MAX_CENTS, list_plan_snapshots, open_db
 from youyu_text import _source_badge
 from youyu_web import (
     OnDemandWebServer,
@@ -689,6 +689,132 @@ class CodeReviewRegressionTests(unittest.TestCase):
         self.assertEqual(len(created_servers), 1)
         self.assertEqual(created_servers[0].fileno(), -1)
         self.assertFalse(srv2.is_running_in_process())
+
+    def test_carbon_review_security_idempotency_validation_and_bounds(self):
+        # 1. ReDoS bypass patterns (alternation + repeat, many unbounded quantifiers) must be rejected
+        for bad_rx in ("(a|aa)+$", "(?:a|ab)+", "([a-z]|[a-z0-9])+$", "a.*a.*a.*a.*a.*a.*b"):
+            with self.assertRaises(ValueError, msg=bad_rx):
+                youyu_classify.validate_regex_pattern(bad_rx)
+
+        # 2. smart_record retry with explicit id remains idempotent even after category_rules change
+        execute("smart_record", {
+            "item": {"id": "retry-1", "date": "2026-11-28", "amount_cents": 1800, "merchant": "瑞幸咖啡", "purpose": "美式"},
+            "as_of": "2026-11-28",
+        }, self.db)
+        execute("manage_rules", {
+            "action": "upsert",
+            "rule": {"kind": "expense", "match_type": "merchant_contains", "pattern": "瑞幸", "category": "娱乐", "priority": 200},
+        }, self.db)
+        replay = execute("smart_record", {
+            "item": {"id": "retry-1", "date": "2026-11-28", "amount_cents": 1800, "merchant": "瑞幸咖啡", "purpose": "美式"},
+            "as_of": "2026-11-28",
+        }, self.db)
+        self.assertTrue(replay["items"][0]["idempotent_replay"])
+        self.assertEqual(replay["transaction"]["category"], "餐饮")
+        # Conflicting amount on same id still fails
+        with self.assertRaises(ValueError):
+            execute("smart_record", {
+                "item": {"id": "retry-1", "date": "2026-11-28", "amount_cents": 1900, "merchant": "瑞幸咖啡", "purpose": "美式"},
+                "as_of": "2026-11-28",
+            }, self.db)
+
+        # 3. manage_rules(apply_to_existing=True) respects higher-priority rules
+        execute("smart_record", {
+            "item": {"id": "prio-1", "date": "2026-11-28", "amount_cents": 2000, "merchant": "瑞幸咖啡", "purpose": "拿铁"},
+            "as_of": "2026-11-28",
+        }, self.db)
+        low_res = execute("manage_rules", {
+            "action": "upsert",
+            "rule": {"kind": "expense", "match_type": "keyword", "pattern": "拿铁", "category": "学习", "priority": 50},
+            "apply_to_existing": True,
+        }, self.db)
+        self.assertNotIn("prio-1", low_res["reclassified_ids"])
+        self.assertEqual(execute("entries", {"keyword": "prio-1"}, self.db)[0]["category"], "娱乐")
+
+        # 4. patch_plan rejects duplicate fixed/one-off IDs and conflicting category_budgets aliases
+        rev = execute("plan", {}, self.db)["revision"]
+        with self.assertRaises(ValueError):
+            execute("patch_plan", {
+                "expected_revision": rev,
+                "patch": {"upsert_fixed_expenses": [
+                    {"id": "f1", "name": "A", "amount_cents": 100},
+                    {"id": "f1", "name": "B", "amount_cents": 200},
+                ]},
+            }, self.db)
+        with self.assertRaises(ValueError):
+            execute("patch_plan", {
+                "expected_revision": rev,
+                "patch": {"set_category_budgets": {"吃饭": 10000, "餐饮": 20000}},
+            }, self.db)
+
+        # 5. Category budgets include entries booked via record() using category aliases
+        execute("patch_plan", {
+            "expected_revision": rev,
+            "patch": {"set_category_budgets": {"餐饮": 5000}},
+        }, self.db)
+        rec_alias = execute("record", {
+            "transaction": {"id": "alias-rec-1", "date": "2026-11-28", "kind": "expense", "amount_cents": 3000, "category": "吃饭"},
+            "receipt_mode": "compact",
+            "as_of": "2026-11-28",
+        }, self.db)
+        food_cb = next(cb for cb in rec_alias["receipt"]["status"]["category_budgets"] if cb["category"] == "餐饮")
+        self.assertEqual(food_cb["spent_cents"], 1800 + 3000)
+
+        # 6. learn_rule with merchant_contains requires merchant or explicit pattern; tag filter avoids substring false positives
+        with self.assertRaises(ValueError):
+            no_merch = execute("record", {
+                "transaction": {"id": "nm-1", "date": "2026-11-28", "kind": "expense", "amount_cents": 1000, "category": "其他", "note": "杂费", "tags": ["workout"]},
+            }, self.db)
+            execute("correct", {
+                "expected_original": no_merch,
+                "replacement": dict(no_merch, category="日用"),
+                "learn_rule": {"match_type": "merchant_contains"},
+            }, self.db)
+        execute("record", {
+            "transaction": {"id": "tag-exact", "date": "2026-11-28", "kind": "expense", "amount_cents": 500, "category": "餐饮", "tags": ["work"]},
+        }, self.db)
+        self.assertEqual([r["id"] for r in execute("entries", {"tag": "work"}, self.db)], ["tag-exact"])
+
+        # 7. import_bundle(replace=False) rejects DB with existing category_rules even without plan
+        db_rules_only = self.tmp / "rules_only.sqlite3"
+        execute("manage_rules", {
+            "action": "upsert",
+            "rule": {"kind": "expense", "match_type": "keyword", "pattern": "测试", "category": "餐饮"},
+        }, db_rules_only)
+        bundle = execute("export_backup", {}, self.db)
+        with self.assertRaises(ValueError):
+            execute("import_backup", {"bundle": bundle, "replace": False}, db_rules_only)
+
+        # 8. Cumulative balance exceeding MAX_CENTS is rejected atomically
+        db_ov = self.tmp / "overflow.sqlite3"
+        execute("set_plan", {"plan": make_plan(opening_balance_cents=MAX_CENTS), "expected_revision": 0}, db_ov)
+        with self.assertRaises(ValueError):
+            execute("record", {
+                "transaction": {"id": "ov-inc", "date": "2026-11-10", "kind": "income", "amount_cents": 1, "category": "工资"},
+            }, db_ov)
+        self.assertEqual(execute("entries", {}, db_ov), [])
+
+        # 9. Web HTTP rejects NaN / duplicate JSON keys and overlong notes fail cleanly
+        st_nan, _, _ = handle_http_request(self.db, "POST", "/api/action", body=b'{"action":"plan","params":{"x":NaN}}')
+        self.assertEqual(st_nan, HTTPStatus.BAD_REQUEST)
+        st_dup, _, _ = handle_http_request(self.db, "POST", "/api/action", body=b'{"action":"plan","action":"status"}')
+        self.assertEqual(st_dup, HTTPStatus.BAD_REQUEST)
+        with self.assertRaises(ValueError):
+            execute("record", {
+                "transaction": {"id": "long-note", "date": "2026-11-28", "kind": "expense", "amount_cents": 100, "category": "餐饮", "note": "x" * 5000},
+            }, self.db)
+
+        # 10. Failed smart_record batch on fresh DB path leaves no empty sqlite3 file behind
+        fresh_fail = self.tmp / "fresh_fail.sqlite3"
+        with self.assertRaises(ValueError):
+            execute("smart_record", {
+                "items": [
+                    {"id": "same", "date": "2026-11-28", "amount_cents": 100, "purpose": "A"},
+                    {"id": "same", "date": "2026-11-28", "amount_cents": 200, "purpose": "B"},
+                ],
+                "as_of": "2026-11-28",
+            }, fresh_fail)
+        self.assertFalse(fresh_fail.exists())
 
 
 if __name__ == "__main__":

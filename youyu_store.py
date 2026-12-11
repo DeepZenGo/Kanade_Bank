@@ -1,7 +1,9 @@
 """Local CNY ledger. Public amounts are integers in fen and dates are civil dates."""
 
+from calendar import monthrange
 import copy
 import datetime as dt
+import errno
 import json
 import math
 import os
@@ -9,14 +11,17 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import tempfile
 
 from youyu_classify import (
     CATEGORY_SOURCES,
     RULE_MATCH_TYPES,
+    build_rule_regex_cache,
     classify_transaction,
     normalize_category,
     normalize_payment_method,
     normalize_tags,
+    sort_user_rules,
     validate_regex_pattern,
 )
 
@@ -43,10 +48,24 @@ def _object(value, required, optional=()):
         raise ValueError("unknown fields: " + ", ".join(sorted(unexpected)))
 
 
-def _text(value, field):
+def _text(value, field, *, max_len=None):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string")
-    return value.strip()
+    cleaned = value.strip()
+    if max_len is not None and len(cleaned) > max_len:
+        raise ValueError(f"{field} cannot exceed {max_len} characters")
+    return cleaned
+
+
+def _optional_text(value, field, *, max_len=4096, strip=True):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    result = value.strip() if strip else value
+    if max_len is not None and len(result) > max_len:
+        raise ValueError(f"{field} cannot exceed {max_len} characters")
+    return result
 
 
 def _amount(value, field, *, signed=False):
@@ -263,31 +282,11 @@ def validate_transaction(payload):
     )
     if payload["kind"] not in ("income", "expense"):
         raise ValueError("kind must be income or expense")
-    note = payload.get("note", "")
-    if note is None:
-        note = ""
-    if not isinstance(note, str):
-        raise ValueError("note must be a string")
-    linked = payload.get("linked_plan_item", "")
-    if linked is None:
-        linked = ""
-    if not isinstance(linked, str):
-        raise ValueError("linked_plan_item must be a string")
-    subcategory = payload.get("subcategory", "")
-    if subcategory is None:
-        subcategory = ""
-    if not isinstance(subcategory, str):
-        raise ValueError("subcategory must be a string")
-    merchant = payload.get("merchant", "")
-    if merchant is None:
-        merchant = ""
-    if not isinstance(merchant, str):
-        raise ValueError("merchant must be a string")
-    raw_input = payload.get("raw_input", "")
-    if raw_input is None:
-        raw_input = ""
-    if not isinstance(raw_input, str):
-        raise ValueError("raw_input must be a string")
+    note = _optional_text(payload.get("note", ""), "note", max_len=4096, strip=False)
+    linked = _optional_text(payload.get("linked_plan_item", ""), "linked_plan_item", max_len=256)
+    subcategory = _optional_text(payload.get("subcategory", ""), "subcategory", max_len=256)
+    merchant = _optional_text(payload.get("merchant", ""), "merchant", max_len=256)
+    raw_input = _optional_text(payload.get("raw_input", ""), "raw_input", max_len=4096)
     category_source = payload.get("category_source", "manual")
     if category_source is None or category_source == "":
         category_source = "manual"
@@ -297,19 +296,19 @@ def validate_transaction(payload):
     if not isinstance(needs_review, bool):
         raise ValueError("needs_review must be a boolean")
     return {
-        "id": _text(payload["id"], "transaction id"),
+        "id": _text(payload["id"], "transaction id", max_len=256),
         "date": _date(payload["date"]),
         "kind": payload["kind"],
         "amount_cents": _amount(payload["amount_cents"], "amount_cents"),
-        "category": _text(payload["category"], "category"),
-        "subcategory": subcategory.strip(),
-        "merchant": merchant.strip(),
+        "category": _text(payload["category"], "category", max_len=256),
+        "subcategory": subcategory,
+        "merchant": merchant,
         "tags": normalize_tags(payload.get("tags", [])),
         "payment_method": normalize_payment_method(payload.get("payment_method", "")),
         "occurred_time": _time_hhmm(payload.get("occurred_time", "")),
         "note": note,
-        "raw_input": raw_input.strip(),
-        "linked_plan_item": linked.strip(),
+        "raw_input": raw_input,
+        "linked_plan_item": linked,
         "category_source": category_source,
         "needs_review": needs_review,
     }
@@ -635,14 +634,41 @@ def _schema(db, allow_create):
 def open_db(path, write=False):
     """Open a local ledger, creating an empty schema only for an explicit writer."""
     dest = Path(path).expanduser().resolve()
+    created_fresh = False
     if write:
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(fd)
+        if not dest.exists():
+            # Initialize schema in a private temp file before linking so concurrent readers
+            # never observe a 0-byte uninitialized file.
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=".youyu-init-", suffix=".sqlite3", dir=dest.parent)
+            os.close(tmp_fd)
+            tmp_path = Path(tmp_name)
+            try:
+                if os.name == "posix":
+                    os.chmod(tmp_path, 0o600)
+                init_db = sqlite3.connect(str(tmp_path), timeout=10)
+                try:
+                    with init_db:
+                        _schema(init_db, True)
+                finally:
+                    init_db.close()
+                try:
+                    os.link(tmp_path, dest)
+                    created_fresh = True
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS, errno.EACCES):
+                        raise
+                    try:
+                        fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    except FileExistsError:
+                        pass
+                    else:
+                        os.close(fd)
+                        created_fresh = True
+            finally:
+                tmp_path.unlink(missing_ok=True)
     if not dest.is_file():
         raise ValueError("ledger not found; initialize a plan first")
     mode = "rw" if write else "ro"
@@ -661,6 +687,8 @@ def open_db(path, write=False):
             _schema(db, write)
     except BaseException:
         db.close()
+        if created_fresh:
+            dest.unlink(missing_ok=True)
         raise
     return db
 
@@ -767,15 +795,46 @@ def list_plan_snapshots(db):
     }
 
 
-def _write_plan_in_tx(db, plan, expected_revision, effective_month=None):
+def resolve_month_snapshot(db, month):
+    """Resolve the effective historical plan snapshot for month using indexed SQL lookups."""
+    if not _table_exists(db, "plan_snapshots"):
+        return None
+    _month(month)
+    latest_row = db.execute("SELECT MAX(month) AS latest FROM plan_snapshots").fetchone()
+    latest_month = latest_row["latest"] if latest_row is not None else None
+    if not latest_month or month >= latest_month:
+        return None
+    row = db.execute(
+        "SELECT revision,document FROM plan_snapshots WHERE month <= ? ORDER BY month DESC LIMIT 1",
+        (month,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"revision": row["revision"], "plan": _fill_plan_defaults(json.loads(row["document"]))}
+
+
+def _check_ledger_balance_bounds_in_tx(db, plan):
+    tx_net = db.execute(
+        "SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END), 0) FROM transactions"
+    ).fetchone()[0]
+    adj_net = 0
+    if _table_exists(db, "balance_adjustments"):
+        adj_net = db.execute("SELECT COALESCE(SUM(delta_cents), 0) FROM balance_adjustments").fetchone()[0]
+    total = plan["opening_balance_cents"] + tx_net + adj_net
+    if not -MAX_CENTS <= total <= MAX_CENTS:
+        raise ValueError(f"resulting ledger balance exceeds integer fen range [-{MAX_CENTS}, {MAX_CENTS}]")
+
+
+def _write_plan_in_tx(db, plan, expected_revision, effective_month=None, reference_month=None):
     current = get_plan(db)
     revision = current["revision"]
     if expected_revision in (revision, revision - 1) and current["plan"] == plan:
         if effective_month is not None and expected_revision == revision and _table_exists(db, "plan_snapshots"):
-            existing_snaps = list_plan_snapshots(db)
-            if existing_snaps and effective_month < max(existing_snaps):
+            latest_row = db.execute("SELECT MAX(month) AS latest FROM plan_snapshots").fetchone()
+            latest_snap = latest_row["latest"] if latest_row is not None else None
+            if latest_snap is not None and effective_month < latest_snap:
                 raise ValueError(
-                    f"effective_month {effective_month} precedes existing newer plan snapshot {max(existing_snaps)}"
+                    f"effective_month {effective_month} precedes existing newer plan snapshot {latest_snap}"
                 )
             db.execute(
                 "INSERT OR REPLACE INTO plan_snapshots(month,revision,document) VALUES(?,?,?)",
@@ -792,9 +851,12 @@ def _write_plan_in_tx(db, plan, expected_revision, effective_month=None):
         (plan["opening_date"],),
     ).fetchone():
         raise ValueError("opening_date would exclude a recorded balance adjustment")
+    _check_ledger_balance_bounds_in_tx(db, plan)
     has_snapshots = _table_exists(db, "plan_snapshots")
-    existing_snaps = list_plan_snapshots(db) if has_snapshots else {}
-    latest_snap_month = max(existing_snaps) if existing_snaps else None
+    latest_snap_month = None
+    if has_snapshots:
+        latest_row = db.execute("SELECT MAX(month) AS latest FROM plan_snapshots").fetchone()
+        latest_snap_month = latest_row["latest"] if latest_row is not None else None
     if effective_month is not None and latest_snap_month is not None and effective_month < latest_snap_month:
         raise ValueError(
             f"effective_month {effective_month} precedes existing newer plan snapshot {latest_snap_month}"
@@ -809,9 +871,11 @@ def _write_plan_in_tx(db, plan, expected_revision, effective_month=None):
         elif current["plan"] is None:
             snap_month = plan["opening_date"][:7]
         else:
-            candidates = [plan["opening_date"][:7], dt.date.today().isoformat()[:7]]
+            candidates = [plan["opening_date"][:7]]
             if latest_snap_month is not None:
                 candidates.append(latest_snap_month)
+            if reference_month is not None:
+                candidates.append(reference_month)
             snap_month = max(candidates)
         # Preserve the prior plan snapshot for its opening month when moving into a newer effective month.
         if current["plan"] is not None:
@@ -829,16 +893,20 @@ def _write_plan_in_tx(db, plan, expected_revision, effective_month=None):
     return {"revision": next_revision, "plan": plan}
 
 
-def put_plan(db, payload, expected_revision, effective_month=None):
+def put_plan(db, payload, expected_revision, effective_month=None, reference_month=None):
     """Replace the full plan atomically; revision zero initializes a new plan."""
     plan = validate_plan(payload)
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError("expected_revision must be a nonnegative integer")
     if effective_month is not None:
         effective_month = _month(effective_month, "effective_month")
+    if reference_month is not None:
+        reference_month = _month(reference_month, "reference_month")
     with db:
         db.execute("BEGIN IMMEDIATE")
-        return _write_plan_in_tx(db, plan, expected_revision, effective_month=effective_month)
+        return _write_plan_in_tx(
+            db, plan, expected_revision, effective_month=effective_month, reference_month=reference_month
+        )
 
 
 _PATCH_SCALAR_KEYS = (
@@ -870,7 +938,7 @@ _FULL_PLAN_PROMOTION_KEYS = frozenset({
 })
 
 
-def patch_plan(db, patch, expected_revision, effective_month=None):
+def patch_plan(db, patch, expected_revision, effective_month=None, reference_month=None):
     """Apply a validated partial update to an existing plan atomically."""
     if not isinstance(patch, dict) or not patch:
         raise ValueError("patch must be a non-empty JSON object")
@@ -882,6 +950,8 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
         raise ValueError("expected_revision must be a positive integer when patching an existing plan")
     if effective_month is not None:
         effective_month = _month(effective_month, "effective_month")
+    if reference_month is not None:
+        reference_month = _month(reference_month, "reference_month")
 
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -919,6 +989,7 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
             if not isinstance(items, list):
                 raise ValueError("upsert_fixed_expenses must be an array")
             by_id = {item["id"]: idx for idx, item in enumerate(draft["fixed_expenses"])}
+            seen_patch_ids = set()
             for raw in items:
                 if not isinstance(raw, dict):
                     raise ValueError("each upsert_fixed_expenses item must be an object")
@@ -926,6 +997,9 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
                 if extra:
                     raise ValueError("unknown fixed expense patch fields: " + ", ".join(sorted(extra)))
                 item_id = _text(raw.get("id"), "fixed expense id")
+                if item_id in seen_patch_ids:
+                    raise ValueError(f"duplicate fixed expense id in patch: {item_id}")
+                seen_patch_ids.add(item_id)
                 if item_id in by_id:
                     merged = dict(draft["fixed_expenses"][by_id[item_id]])
                     merged.update({k: v for k, v in raw.items() if k != "id"})
@@ -963,6 +1037,7 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
                 raise ValueError("upsert_one_off_events must be an array")
             draft.setdefault("one_off_events", [])
             by_id = {ev["id"]: idx for idx, ev in enumerate(draft["one_off_events"])}
+            seen_event_ids = set()
             for raw in events:
                 if not isinstance(raw, dict):
                     raise ValueError("each upsert_one_off_events item must be an object")
@@ -970,6 +1045,9 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
                 if extra:
                     raise ValueError("unknown one_off_event patch fields: " + ", ".join(sorted(extra)))
                 ev_id = _text(raw.get("id"), "one_off_event id")
+                if ev_id in seen_event_ids:
+                    raise ValueError(f"duplicate one_off_event id in patch: {ev_id}")
+                seen_event_ids.add(ev_id)
                 if ev_id in by_id:
                     merged = dict(draft["one_off_events"][by_id[ev_id]])
                     merged.update({k: v for k, v in raw.items() if k != "id"})
@@ -1008,9 +1086,13 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
             if not isinstance(budgets, dict):
                 raise ValueError("set_category_budgets must map category names to integer fen or null")
             draft.setdefault("category_budgets", {})
+            seen_canon = {}
             for raw_cat, amount in budgets.items():
                 cat_text = _text(raw_cat, "set_category_budgets key")
                 norm_cat, _, _ = normalize_category("expense", cat_text)
+                if norm_cat in seen_canon and seen_canon[norm_cat] != amount:
+                    raise ValueError(f"conflicting category_budgets entries for canonical category: {norm_cat}")
+                seen_canon[norm_cat] = amount
                 if amount is None:
                     draft["category_budgets"].pop(cat_text, None)
                     draft["category_budgets"].pop(norm_cat, None)
@@ -1029,7 +1111,13 @@ def patch_plan(db, patch, expected_revision, effective_month=None):
 
         validated = validate_plan(draft)
         actual_changed = [key for key in changed if current["plan"].get(key) != validated.get(key)]
-        result = _write_plan_in_tx(db, validated, expected_revision, effective_month=effective_month)
+        result = _write_plan_in_tx(
+            db,
+            validated,
+            expected_revision,
+            effective_month=effective_month,
+            reference_month=reference_month,
+        )
         return {
             "revision": result["revision"],
             "plan": result["plan"],
@@ -1174,11 +1262,23 @@ def upsert_category_rule(db, payload, *, apply_to_existing=False):
         saved, created = _upsert_category_rule_in_tx(db, payload)
         reclassified_ids = []
         if apply_to_existing:
+            kind_rules = sort_user_rules(list_category_rules(db, kind=saved["kind"]))
+            regex_cache = build_rule_regex_cache(kind_rules)
             rows = db.execute("SELECT * FROM transactions WHERE kind=? ORDER BY date,id", (saved["kind"],)).fetchall()
             for row in rows:
                 tx = _row_to_tx(row)
                 combined = " ".join(p for p in (tx["note"], tx["raw_input"]) if p).strip()
-                if match_user_rule(saved, merchant=tx["merchant"], text=combined):
+                top_rule = None
+                for rule in kind_rules:
+                    if match_user_rule(
+                        rule,
+                        merchant=tx["merchant"],
+                        text=combined,
+                        compiled_rx=regex_cache.get(rule["id"]),
+                    ):
+                        top_rule = rule
+                        break
+                if top_rule is not None and top_rule["id"] == saved["id"]:
                     merged_tags = normalize_tags(tx["tags"] + saved["tags"])
                     new_link = tx["linked_plan_item"] or saved["linked_plan_item"]
                     if saved["subcategory"]:
@@ -1270,7 +1370,9 @@ def _book(db, tx, previous=None, *, auto_init=False):
             plan, _ = _ensure_bookkeeping_plan_in_tx(db, tx["date"])
         elif auto_init:
             plan, _ = _ensure_bookkeeping_plan_in_tx(db, tx["date"])
-        saved, _ = _book_in_tx(db, plan, tx, previous=previous)
+        saved, replay = _book_in_tx(db, plan, tx, previous=previous)
+        if not replay:
+            _check_ledger_balance_bounds_in_tx(db, plan)
         return saved
 
 
@@ -1289,7 +1391,10 @@ def put_transaction_with_meta(db, payload, *, auto_init=False):
             plan, _ = _ensure_bookkeeping_plan_in_tx(db, tx["date"])
         elif auto_init:
             plan, _ = _ensure_bookkeeping_plan_in_tx(db, tx["date"])
-        return _book_in_tx(db, plan, tx)
+        saved, replay = _book_in_tx(db, plan, tx)
+        if not replay:
+            _check_ledger_balance_bounds_in_tx(db, plan)
+        return saved, replay
 
 
 def put_transactions_batch(db, payloads, *, auto_init=False):
@@ -1316,9 +1421,13 @@ def put_transactions_batch(db, payloads, *, auto_init=False):
         elif auto_init:
             plan, _ = _ensure_bookkeeping_plan_in_tx(db, earliest_date)
         results = []
+        any_new = False
         for tx in normalized:
             saved, replay = _book_in_tx(db, plan, tx)
+            any_new = any_new or not replay
             results.append({"transaction": saved, "idempotent_replay": replay})
+        if any_new:
+            _check_ledger_balance_bounds_in_tx(db, plan)
         return results
 
 
@@ -1340,67 +1449,43 @@ def _normalize_smart_item(raw, default_date):
     if kind not in ("income", "expense"):
         raise ValueError("kind must be income or expense")
     tx_date = _date(raw["date"]) if raw.get("date") else _date(default_date)
-    tx_id = _text(raw["id"], "transaction id") if raw.get("id") else f"smart-{tx_date.replace('-', '')}-{secrets.token_hex(4)}"
-    purpose = raw.get("purpose", "")
-    note = raw.get("note", "")
-    if purpose is None:
-        purpose = ""
-    if note is None:
-        note = ""
-    if not isinstance(purpose, str) or not isinstance(note, str):
-        raise ValueError("purpose and note must be strings")
-    purpose = purpose.strip()
-    note = note.strip()
+    explicit_id = bool(raw.get("id"))
+    tx_id = _text(raw["id"], "transaction id", max_len=256) if explicit_id else f"smart-{tx_date.replace('-', '')}-{secrets.token_hex(8)}"
+    purpose = _optional_text(raw.get("purpose", ""), "purpose", max_len=2048)
+    note = _optional_text(raw.get("note", ""), "note", max_len=4096)
     if purpose and note and purpose not in note:
         merged_note = f"{purpose}；{note}"
     else:
         merged_note = note or purpose
-    merchant = raw.get("merchant", "")
-    if merchant is None:
-        merchant = ""
-    if not isinstance(merchant, str):
-        raise ValueError("merchant must be a string")
-    raw_input = raw.get("raw_input", "")
-    if raw_input is None:
-        raw_input = ""
-    if not isinstance(raw_input, str):
-        raise ValueError("raw_input must be a string")
-    cat = raw.get("category", "")
-    if cat is None:
-        cat = ""
-    if not isinstance(cat, str):
-        raise ValueError("category must be a string")
-    sub = raw.get("subcategory", "")
-    if sub is None:
-        sub = ""
-    if not isinstance(sub, str):
-        raise ValueError("subcategory must be a string")
+    if len(merged_note) > 4096:
+        raise ValueError("note cannot exceed 4096 characters")
+    merchant = _optional_text(raw.get("merchant", ""), "merchant", max_len=256)
+    raw_input = _optional_text(raw.get("raw_input", ""), "raw_input", max_len=4096)
+    cat = _optional_text(raw.get("category", ""), "category", max_len=256)
+    sub = _optional_text(raw.get("subcategory", ""), "subcategory", max_len=256)
     cat_locked = raw.get("category_locked", False)
     if not isinstance(cat_locked, bool):
         raise ValueError("category_locked must be a boolean")
     needs_review = raw.get("needs_review")
     if needs_review is not None and not isinstance(needs_review, bool):
         raise ValueError("needs_review must be a boolean")
-    linked = raw.get("linked_plan_item", "")
-    if linked is None:
-        linked = ""
-    if not isinstance(linked, str):
-        raise ValueError("linked_plan_item must be a string")
+    linked = _optional_text(raw.get("linked_plan_item", ""), "linked_plan_item", max_len=256)
     return {
         "id": tx_id,
+        "explicit_id": explicit_id,
         "date": tx_date,
         "kind": kind,
         "amount_cents": amount_cents,
         "note": merged_note,
-        "merchant": merchant.strip(),
-        "category": cat.strip(),
-        "subcategory": sub.strip(),
+        "merchant": merchant,
+        "category": cat,
+        "subcategory": sub,
         "category_locked": cat_locked,
         "tags": normalize_tags(raw.get("tags", [])),
         "payment_method": normalize_payment_method(raw.get("payment_method", "")),
         "occurred_time": _time_hhmm(raw.get("occurred_time", "")),
-        "raw_input": raw_input.strip(),
-        "linked_plan_item": linked.strip(),
+        "raw_input": raw_input,
+        "linked_plan_item": linked,
         "needs_review": needs_review,
     }
 
@@ -1424,6 +1509,27 @@ def _pending_plan_items_for_month(plan, month_rows, month):
     return pending_fixed, pending_one_offs
 
 
+def _smart_input_matches_existing(item, existing):
+    """Return True when a retried explicit-ID smart item matches the stored record's raw user inputs."""
+    if not (
+        existing["date"] == item["date"]
+        and existing["kind"] == item["kind"]
+        and existing["amount_cents"] == item["amount_cents"]
+        and existing["note"] == item["note"]
+        and existing["merchant"] == item["merchant"]
+        and existing["occurred_time"] == item["occurred_time"]
+        and existing["raw_input"] == item["raw_input"]
+        and existing["payment_method"] == item["payment_method"]
+        and existing["linked_plan_item"] == item["linked_plan_item"]
+        and set(item["tags"]).issubset(set(existing["tags"]))
+    ):
+        return False
+    if item["category_locked"] and item["category"]:
+        locked_cat, _, _ = normalize_category(item["kind"], item["category"], item["subcategory"])
+        return existing["category"] == locked_cat
+    return True
+
+
 def book_smart_transactions(db, raw_items, *, default_date, auto_init=True):
     """Classify and atomically book 1-50 standardized smart-bookkeeping items."""
     if not isinstance(raw_items, list) or not raw_items:
@@ -1444,16 +1550,21 @@ def book_smart_transactions(db, raw_items, *, default_date, auto_init=True):
         elif auto_init:
             plan, _ = _ensure_bookkeeping_plan_in_tx(db, earliest_date)
 
-        user_rules = list_category_rules(db)
+        user_rules = sort_user_rules(list_category_rules(db))
+        regex_cache = build_rule_regex_cache(user_rules)
         snapshots = list_plan_snapshots(db)
         latest_snap_month = max(snapshots.keys()) if snapshots else None
-        all_rows = list_transactions(db)
+
+        target_months = sorted({item["date"][:7] for item in prepared})
         month_rows_map = {}
-        for r in all_rows:
-            month_rows_map.setdefault(r["date"][:7], []).append(r)
+        for m in target_months:
+            y_num, m_num = int(m[:4]), int(m[5:7])
+            m_end = f"{m}-{monthrange(y_num, m_num)[1]:02d}"
+            month_rows_map[m] = list_transactions(db, start=f"{m}-01", end=m_end)
 
         results = []
         seen_in_batch = {}
+        any_new = False
         for item in prepared:
             tx_month = item["date"][:7]
             eff_plan = plan
@@ -1469,6 +1580,8 @@ def book_smart_transactions(db, raw_items, *, default_date, auto_init=True):
                 user_rules=user_rules,
                 pending_fixed=pending_fixed,
                 pending_one_offs=pending_one_offs,
+                user_rules_sorted=True,
+                rule_regex_cache=regex_cache,
             )
             tx_payload = validate_transaction({
                 "id": item["id"],
@@ -1492,8 +1605,23 @@ def book_smart_transactions(db, raw_items, *, default_date, auto_init=True):
                 raise ValueError(f"conflicting duplicate transaction id in batch: {tx_payload['id']}")
             seen_in_batch[tx_payload["id"]] = tx_payload
 
-            saved, replay = _book_in_tx(db, plan, tx_payload)
+            existing_row = db.execute("SELECT * FROM transactions WHERE id=?", (tx_payload["id"],)).fetchone()
+            existing_tx = _row_to_tx(existing_row) if existing_row is not None else None
+            if (
+                existing_tx is not None
+                and existing_tx != tx_payload
+                and item.get("explicit_id")
+                and (
+                    existing_tx["category_source"] in ("learned_rule", "builtin_rule")
+                    or cls["category_source"] == "learned_rule"
+                )
+                and _smart_input_matches_existing(item, existing_tx)
+            ):
+                saved, replay = existing_tx, True
+            else:
+                saved, replay = _book_in_tx(db, plan, tx_payload)
             if not replay:
+                any_new = True
                 month_rows_map.setdefault(tx_month, []).append(saved)
                 if cls["matched_rule_id"] is not None:
                     db.execute(
@@ -1505,6 +1633,8 @@ def book_smart_transactions(db, raw_items, *, default_date, auto_init=True):
                 "idempotent_replay": replay,
                 "classification": cls,
             })
+        if any_new:
+            _check_ledger_balance_bounds_in_tx(db, plan)
         return {"items": results, "auto_initialized_plan": auto_initialized}
 
 
@@ -1521,10 +1651,14 @@ def replace_transaction_with_meta(db, payload, expected_original, *, learn_rule=
             (),
             ("kind", "match_type", "pattern", "category", "subcategory", "tags", "linked_plan_item", "priority"),
         )
+        mtype = learn_rule.get("match_type", "merchant_contains" if tx["merchant"] else "keyword")
+        explicit_pattern = learn_rule.get("pattern")
+        if mtype in ("merchant_exact", "merchant_contains") and not explicit_pattern and not tx["merchant"]:
+            raise ValueError(f"{mtype} rule requires pattern or transaction merchant")
         rule_draft = {
             "kind": learn_rule.get("kind", tx["kind"]),
-            "match_type": learn_rule.get("match_type", "merchant_contains" if tx["merchant"] else "keyword"),
-            "pattern": learn_rule.get("pattern") or tx["merchant"] or tx["note"],
+            "match_type": mtype,
+            "pattern": explicit_pattern or tx["merchant"] or tx["note"],
             "category": learn_rule.get("category", tx["category"]),
             "subcategory": learn_rule.get("subcategory", tx["subcategory"]),
             "tags": learn_rule.get("tags", []),
@@ -1539,10 +1673,28 @@ def replace_transaction_with_meta(db, payload, expected_original, *, learn_rule=
         plan = get_plan(db)["plan"]
         if plan is None:
             raise ValueError("initialize a plan before recording transactions")
-        saved, _ = _book_in_tx(db, plan, tx, previous=previous)
+        saved, replay = _book_in_tx(db, plan, tx, previous=previous)
+        if not replay:
+            _check_ledger_balance_bounds_in_tx(db, plan)
         saved_rule = None
         if rule_spec is not None:
-            saved_rule, _ = _upsert_category_rule_in_tx(db, rule_spec)
+            if replay:
+                existing_rule_row = db.execute(
+                    "SELECT * FROM category_rules WHERE kind=? AND match_type=? AND lower(pattern)=lower(?)",
+                    (rule_spec["kind"], rule_spec["match_type"], rule_spec["pattern"]),
+                ).fetchone()
+                if existing_rule_row is not None:
+                    existing_rule = _row_to_rule(existing_rule_row)
+                    if (
+                        existing_rule["category"] == rule_spec["category"]
+                        and existing_rule["subcategory"] == rule_spec["subcategory"]
+                        and existing_rule["tags"] == rule_spec["tags"]
+                        and existing_rule["linked_plan_item"] == rule_spec["linked_plan_item"]
+                        and existing_rule["priority"] == rule_spec["priority"]
+                    ):
+                        saved_rule = existing_rule
+            if saved_rule is None:
+                saved_rule, _ = _upsert_category_rule_in_tx(db, rule_spec)
         return saved, saved_rule
 
 
@@ -1599,7 +1751,8 @@ def list_transactions(
         filters.append("category = ?")
         params.append(_text(category, "category"))
 
-    has_v3 = _column_exists(db, "transactions", "subcategory")
+    schema_ver = db.execute("PRAGMA user_version").fetchone()[0]
+    has_v3 = schema_ver >= 3 if schema_ver else _column_exists(db, "transactions", "subcategory")
     if subcategory is not None:
         sub_txt = _text(subcategory, "subcategory")
         if has_v3:
@@ -1641,7 +1794,7 @@ def list_transactions(
 
     if keyword is not None:
         kw = _text(keyword, "keyword").lower()
-        has_link_col = _column_exists(db, "transactions", "linked_plan_item")
+        has_link_col = True if has_v3 else (schema_ver >= 2 or _column_exists(db, "transactions", "linked_plan_item"))
         if has_v3:
             filters.append(
                 "(instr(lower(category), ?) > 0 OR instr(lower(subcategory), ?) > 0 "
@@ -1660,6 +1813,15 @@ def list_transactions(
             filters.append("(instr(lower(category), ?) > 0 OR instr(lower(note), ?) > 0 OR instr(lower(id), ?) > 0)")
             params.extend([kw, kw, kw])
 
+    tag_filter = None
+    if tag is not None:
+        tag_filter = _text(tag, "tag").lstrip("#").strip().lower()
+        if not has_v3:
+            return []
+        if tag_filter.isascii():
+            filters.append("instr(lower(tags_json), ?) > 0")
+            params.append(tag_filter)
+
     if order not in ("asc", "desc"):
         raise ValueError("order must be asc or desc")
     direction = "ASC" if order == "asc" else "DESC"
@@ -1667,12 +1829,6 @@ def list_transactions(
     if filters:
         query += " WHERE " + " AND ".join(filters)
     query += f" ORDER BY date {direction}, id {direction}"
-
-    tag_filter = None
-    if tag is not None:
-        tag_filter = _text(tag, "tag").lstrip("#").strip().lower()
-        if not has_v3:
-            return []
 
     if limit is not None:
         if type(limit) is not int or not 1 <= limit <= 1000:
@@ -1687,6 +1843,16 @@ def list_transactions(
         if limit is not None:
             rows = rows[:limit]
     return rows
+
+
+def list_distinct_categories(db):
+    """Return sorted distinct booked category names grouped by kind without loading full rows."""
+    rows = db.execute("SELECT DISTINCT kind, category FROM transactions ORDER BY category").fetchall()
+    result = {"expense": [], "income": []}
+    for row in rows:
+        if row["kind"] in result:
+            result[row["kind"]].append(row["category"])
+    return result
 
 
 def list_adjustments(db, start=None, end=None):
@@ -1799,7 +1965,13 @@ def import_bundle(db, bundle, *, replace=False):
     with db:
         db.execute("BEGIN IMMEDIATE")
         current = get_plan(db)
-        if current["plan"] is not None and not replace:
+        has_data = (
+            current["plan"] is not None
+            or db.execute("SELECT 1 FROM transactions LIMIT 1").fetchone() is not None
+            or (_table_exists(db, "balance_adjustments") and db.execute("SELECT 1 FROM balance_adjustments LIMIT 1").fetchone() is not None)
+            or (_table_exists(db, "category_rules") and db.execute("SELECT 1 FROM category_rules LIMIT 1").fetchone() is not None)
+        )
+        if has_data and not replace:
             raise ValueError("ledger already contains data; pass replace=true to confirm overwrite")
         db.execute("DELETE FROM transactions")
         db.execute("DELETE FROM balance_adjustments")
@@ -1851,6 +2023,7 @@ def import_bundle(db, bundle, *, replace=False):
                     "updated_at": rule["updated_at"],
                 },
             )
+        _check_ledger_balance_bounds_in_tx(db, plan)
         return {
             "plan_revision": revision,
             "transaction_count": len(transactions),

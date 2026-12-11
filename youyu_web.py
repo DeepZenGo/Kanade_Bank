@@ -8,7 +8,7 @@ command (`web stop` / `POST /api/shutdown`) or automatically after inactivity.
 """
 
 from calendar import monthrange
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 import hashlib
 import hmac
@@ -32,6 +32,11 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
 import urllib.request
 import webbrowser
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
 
 from youyu import ROOT, _resolve_month_snapshot, execute, render_app_html, resolve_default_db
 from youyu_classify import taxonomy_summary
@@ -532,6 +537,27 @@ def _json_response(status, payload):
     return status, "application/json; charset=utf-8", raw
 
 
+def _reject_nonfinite(token):
+    raise ValueError(f"Invalid JSON number: {token}")
+
+
+def _unique_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def _parse_json_body(raw_bytes):
+    return json.loads(
+        raw_bytes.decode("utf-8"),
+        parse_constant=_reject_nonfinite,
+        object_pairs_hook=_unique_json_pairs,
+    )
+
+
 def handle_http_request(db_path, method, path, headers=None, body=b"", *, runtime=None):
     """Pure HTTP request dispatcher returning (HTTPStatus, content_type, body_bytes)."""
     hdrs = {k.lower(): v for k, v in (headers or {}).items()}
@@ -581,7 +607,7 @@ def handle_http_request(db_path, method, path, headers=None, body=b"", *, runtim
             if not body or len(body) > 4096:
                 return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid request body size"})
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = _parse_json_body(body)
             except (UnicodeDecodeError, ValueError):
                 return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid JSON body"})
             token = payload.get("token") if isinstance(payload, dict) else None
@@ -605,7 +631,7 @@ def handle_http_request(db_path, method, path, headers=None, body=b"", *, runtim
         if not body or len(body) > MAX_BODY_BYTES:
             return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid request body size"})
         try:
-            payload = json.loads(body.decode("utf-8"))
+            payload = _parse_json_body(body)
         except (UnicodeDecodeError, ValueError):
             return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid JSON body"})
         if not isinstance(payload, dict):
@@ -625,6 +651,8 @@ def handle_http_request(db_path, method, path, headers=None, body=b"", *, runtim
 
 def make_handler(db_path, *, runtime=None):
     class YouyuHandler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def log_message(self, format, *args):
             return
 
@@ -640,9 +668,16 @@ def make_handler(db_path, *, runtime=None):
                         status, ctype, raw = _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid content-length"})
                     else:
                         body = self.rfile.read(length)
-                        status, ctype, raw = handle_http_request(db_path, method, self.path, self.headers, body, runtime=runtime)
+                        if len(body) != length:
+                            status, ctype, raw = _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "incomplete request body"})
+                        else:
+                            status, ctype, raw = handle_http_request(db_path, method, self.path, self.headers, body, runtime=runtime)
                 else:
                     status, ctype, raw = handle_http_request(db_path, method, self.path, self.headers, body, runtime=runtime)
+            except (TimeoutError, socket.timeout):
+                status, ctype, raw = _json_response(
+                    HTTPStatus.REQUEST_TIMEOUT, {"ok": False, "error": "request body timeout"}
+                )
             except Exception:
                 status, ctype, raw = _json_response(
                     HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "internal server error"}
@@ -840,6 +875,26 @@ def stop_web_ui(db_path=None, *, web_ui_mode="on-demand"):
     }
 
 
+@contextmanager
+def _startup_lock(sfile):
+    if fcntl is None:
+        yield
+        return
+    sfile.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if hasattr(os, "getuid") and not _is_owned_dir_safe(sfile.parent):
+        raise PermissionError(f"refusing to create startup lock in untrusted directory: {sfile.parent}")
+    lock_path = sfile.with_suffix(".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def start_background_web_ui(
     db_path=None,
     *,
@@ -858,65 +913,67 @@ def start_background_web_ui(
     checked_port = _validate_port(port)
     timeout = _validate_idle_timeout(idle_timeout_seconds)
 
-    current = get_web_ui_status(resolved, web_ui_mode=mode)
-    if current["running"]:
-        opened = _open_browser_safely(current["url"]) if open_browser else False
-        return {**current, "already_running": True, "opened_browser": opened}
+    sfile = state_file_path(resolved)
+    with _startup_lock(sfile):
+        current = get_web_ui_status(resolved, web_ui_mode=mode)
+        if current["running"]:
+            opened = _open_browser_safely(current["url"]) if open_browser else False
+            return {**current, "already_running": True, "opened_browser": opened}
 
-    cmd = [
-        sys.executable,
-        str(ROOT / "youyu.py"),
-        "--db",
-        str(resolved),
-        "serve",
-        "--host",
-        checked_host,
-        "--port",
-        str(checked_port),
-        "--idle-timeout",
-        str(int(timeout) if timeout.is_integer() else timeout),
-        "--mode",
-        "on-demand",
-        "--quiet",
-    ]
-    popen_kwargs = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "cwd": str(ROOT),
-    }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
-        )
-    else:
-        popen_kwargs["start_new_session"] = True
+        cmd = [
+            sys.executable,
+            str(ROOT / "youyu.py"),
+            "--db",
+            str(resolved),
+            "serve",
+            "--host",
+            checked_host,
+            "--port",
+            str(checked_port),
+            "--idle-timeout",
+            str(int(timeout) if timeout.is_integer() else timeout),
+            "--mode",
+            "on-demand",
+            "--quiet",
+        ]
+        popen_kwargs = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "cwd": str(ROOT),
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
 
-    _reap_detached_procs()
-    with tempfile.TemporaryFile(mode="w+b") as err_file:
-        proc = subprocess.Popen(cmd, stderr=err_file, **popen_kwargs)
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            status = get_web_ui_status(resolved, web_ui_mode=mode)
-            if status["running"] and status.get("pid") == proc.pid:
-                with _DETACHED_LOCK:
-                    _DETACHED_PROCS.append(proc)
-                opened = _open_browser_safely(status["url"]) if open_browser else False
-                return {**status, "already_running": False, "opened_browser": opened}
-            if proc.poll() is not None:
-                err_file.seek(0)
-                detail = err_file.read().decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"failed to start Web UI (exit {proc.returncode}): {detail or 'unknown error'}")
-            time.sleep(0.05)
+        _reap_detached_procs()
+        with tempfile.TemporaryFile(mode="w+b") as err_file:
+            proc = subprocess.Popen(cmd, stderr=err_file, **popen_kwargs)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                status = get_web_ui_status(resolved, web_ui_mode=mode)
+                if status["running"] and status.get("pid") == proc.pid:
+                    with _DETACHED_LOCK:
+                        _DETACHED_PROCS.append(proc)
+                    opened = _open_browser_safely(status["url"]) if open_browser else False
+                    return {**status, "already_running": False, "opened_browser": opened}
+                if proc.poll() is not None:
+                    err_file.seek(0)
+                    detail = err_file.read().decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"failed to start Web UI (exit {proc.returncode}): {detail or 'unknown error'}")
+                time.sleep(0.05)
 
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=1.0)
-    raise RuntimeError("timed out waiting for on-demand Web UI to become ready")
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        raise RuntimeError("timed out waiting for on-demand Web UI to become ready")
 
 
 class OnDemandWebServer:
@@ -1023,7 +1080,6 @@ class OnDemandWebServer:
                 sfile = state_file_path(self.db_path)
                 try:
                     _write_state_file(sfile, runtime.state_record())
-                    runtime.start_idle_watchdog()
 
                     def _serve():
                         try:
@@ -1043,6 +1099,7 @@ class OnDemandWebServer:
                     self._runtime = runtime
                     self._thread = thread
                     thread.start()
+                    runtime.start_idle_watchdog()
                     snapshot = runtime.health_snapshot()
                 except BaseException:
                     runtime._stop_event.set()

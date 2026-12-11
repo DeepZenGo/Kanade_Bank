@@ -26,6 +26,9 @@ RULE_MATCH_TYPES = (
 MAX_TAGS = 10
 MAX_TAG_LEN = 24
 MAX_REGEX_LEN = 120
+MAX_REGEX_UNBOUNDED_QUANTIFIERS = 4
+MAX_REGEX_INPUT_MERCHANT_LEN = 2000
+MAX_REGEX_INPUT_TEXT_LEN = 4000
 
 DEFAULT_TAXONOMY = {
     "expense": [
@@ -639,11 +642,14 @@ def normalize_category(kind, category, subcategory=""):
 def _check_regex_safety(pattern):
     """Reject high-risk catastrophic backtracking (ReDoS) regex constructs."""
     in_class = False
-    # Stack entries track whether the current group contains an unbounded/repeating quantifier
+    # Stack entries track whether the current group contains a repeating quantifier or '|' alternation.
     group_has_repeat = [False]
+    group_has_alt = [False]
     i = 0
     n = len(pattern)
     last_atom_was_group_with_repeat = False
+    last_atom_was_group_with_alt = False
+    unbounded_quantifiers = 0
     while i < n:
         ch = pattern[i]
         if ch == "\\":
@@ -655,6 +661,7 @@ def _check_regex_safety(pattern):
             else:
                 i += 1
             last_atom_was_group_with_repeat = False
+            last_atom_was_group_with_alt = False
             continue
         if in_class:
             if ch == "]":
@@ -664,27 +671,44 @@ def _check_regex_safety(pattern):
         if ch == "[":
             in_class = True
             last_atom_was_group_with_repeat = False
+            last_atom_was_group_with_alt = False
             i += 1
             continue
         if ch == "(":
             if pattern[i : i + 4] == "(?P=":
                 raise ValueError("regex backreferences ((?P=...)) are not allowed for safety")
             group_has_repeat.append(False)
+            group_has_alt.append(False)
             last_atom_was_group_with_repeat = False
+            last_atom_was_group_with_alt = False
             i += 1
             continue
         if ch == ")":
             had_repeat = group_has_repeat.pop() if len(group_has_repeat) > 1 else False
+            had_alt = group_has_alt.pop() if len(group_has_alt) > 1 else False
             if had_repeat and group_has_repeat:
                 group_has_repeat[-1] = True
+            if had_alt and group_has_alt:
+                group_has_alt[-1] = True
             last_atom_was_group_with_repeat = had_repeat
+            last_atom_was_group_with_alt = had_alt
+            i += 1
+            continue
+        if ch == "|":
+            group_has_alt[-1] = True
+            last_atom_was_group_with_repeat = False
+            last_atom_was_group_with_alt = False
             i += 1
             continue
         if ch in ("+", "*"):
-            if last_atom_was_group_with_repeat:
-                raise ValueError("nested quantifiers in regex are not allowed for safety")
+            if last_atom_was_group_with_repeat or last_atom_was_group_with_alt:
+                raise ValueError("nested quantifiers or repeated alternations in regex are not allowed for safety")
+            unbounded_quantifiers += 1
+            if unbounded_quantifiers > MAX_REGEX_UNBOUNDED_QUANTIFIERS:
+                raise ValueError("too many unbounded quantifiers in regex for safety")
             group_has_repeat[-1] = True
             last_atom_was_group_with_repeat = False
+            last_atom_was_group_with_alt = False
             # Consume optional lazy/possessive modifier
             if i + 1 < n and pattern[i + 1] in ("?", "+"):
                 i += 2
@@ -696,17 +720,24 @@ def _check_regex_safety(pattern):
             if m:
                 min_rep = int(m.group(1))
                 max_str = m.group(2)
-                is_multi = (max_str is None and min_rep > 1) or (max_str == "") or (max_str is not None and max_str != "" and int(max_str) > 1)
+                is_unbounded = max_str == ""
+                is_multi = (max_str is None and min_rep > 1) or is_unbounded or (max_str is not None and max_str != "" and int(max_str) > 1)
                 if is_multi:
-                    if last_atom_was_group_with_repeat:
-                        raise ValueError("nested quantifiers in regex are not allowed for safety")
+                    if last_atom_was_group_with_repeat or last_atom_was_group_with_alt:
+                        raise ValueError("nested quantifiers or repeated alternations in regex are not allowed for safety")
+                    if is_unbounded:
+                        unbounded_quantifiers += 1
+                        if unbounded_quantifiers > MAX_REGEX_UNBOUNDED_QUANTIFIERS:
+                            raise ValueError("too many unbounded quantifiers in regex for safety")
                     group_has_repeat[-1] = True
                 last_atom_was_group_with_repeat = False
+                last_atom_was_group_with_alt = False
                 i += m.end()
                 if i < n and pattern[i] in ("?", "+"):
                     i += 1
                 continue
         last_atom_was_group_with_repeat = False
+        last_atom_was_group_with_alt = False
         i += 1
 
 
@@ -723,7 +754,19 @@ def validate_regex_pattern(pattern):
     return pattern
 
 
-def match_user_rule(rule, *, merchant, text):
+def compile_user_rule_regex(pattern):
+    """Validate and compile a user regex pattern once for repeated matching."""
+    try:
+        pat = pattern.strip()
+        if not pat or len(pat) > MAX_REGEX_LEN:
+            return None
+        _check_regex_safety(pat)
+        return re.compile(pat, re.IGNORECASE)
+    except (re.error, ValueError):
+        return None
+
+
+def match_user_rule(rule, *, merchant, text, compiled_rx=None):
     """Return True when a stored user rule matches the transaction merchant/text."""
     mtype = rule["match_type"]
     pat = rule["pattern"].strip()
@@ -737,12 +780,12 @@ def match_user_rule(rule, *, merchant, text):
     if mtype == "keyword":
         return pat_low in merch_low or pat_low in text_low
     if mtype == "regex":
-        try:
-            _check_regex_safety(pat)
-            rx = re.compile(pat, re.IGNORECASE)
-        except (re.error, ValueError):
+        rx = compiled_rx if compiled_rx is not None else compile_user_rule_regex(pat)
+        if rx is None:
             return False
-        return bool((merchant and rx.search(merchant)) or (text and rx.search(text)))
+        merch_slice = merchant[:MAX_REGEX_INPUT_MERCHANT_LEN] if merchant else ""
+        text_slice = text[:MAX_REGEX_INPUT_TEXT_LEN] if text else ""
+        return bool((merch_slice and rx.search(merch_slice)) or (text_slice and rx.search(text_slice)))
     return False
 
 
@@ -801,12 +844,32 @@ def _match_pending_plan_link(kind, amount_cents, category, merchant, note, pendi
     return "", ""
 
 
+def sort_user_rules(rules):
+    """Sort user rules deterministically by priority DESC, match_type specificity, id ASC."""
+    type_rank = {"merchant_exact": 0, "merchant_contains": 1, "keyword": 2, "regex": 3}
+    return sorted(
+        rules,
+        key=lambda r: (-int(r.get("priority", 100)), type_rank.get(r["match_type"], 9), r["id"]),
+    )
+
+
+def build_rule_regex_cache(rules):
+    """Precompile regex rules once for batch classification or reclassification."""
+    cache = {}
+    for r in rules:
+        if r.get("match_type") == "regex":
+            cache[r["id"]] = compile_user_rule_regex(r["pattern"])
+    return cache
+
+
 def classify_transaction(
     item,
     *,
     user_rules=(),
     pending_fixed=(),
     pending_one_offs=(),
+    user_rules_sorted=False,
+    rule_regex_cache=None,
 ):
     """Deterministically standardize and classify a transaction candidate.
 
@@ -857,14 +920,14 @@ def classify_transaction(
     else:
         # Priority 2: user self-learned / custom rules
         # Sort stably: priority DESC, then merchant_exact > merchant_contains > keyword > regex, then id ASC
-        type_rank = {"merchant_exact": 0, "merchant_contains": 1, "keyword": 2, "regex": 3}
-        ordered_rules = sorted(
-            (r for r in user_rules if r["kind"] == kind),
-            key=lambda r: (-int(r.get("priority", 100)), type_rank.get(r["match_type"], 9), r["id"]),
-        )
+        if user_rules_sorted:
+            ordered_rules = [r for r in user_rules if r["kind"] == kind]
+        else:
+            ordered_rules = sort_user_rules(r for r in user_rules if r["kind"] == kind)
         matched_rule = None
         for rule in ordered_rules:
-            if match_user_rule(rule, merchant=merchant, text=combined_text):
+            compiled = rule_regex_cache.get(rule["id"]) if rule_regex_cache is not None else None
+            if match_user_rule(rule, merchant=merchant, text=combined_text, compiled_rx=compiled):
                 matched_rule = rule
                 break
 
