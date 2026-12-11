@@ -1267,6 +1267,8 @@ def upsert_category_rule(db, payload, *, apply_to_existing=False):
             rows = db.execute("SELECT * FROM transactions WHERE kind=? ORDER BY date,id", (saved["kind"],)).fetchall()
             for row in rows:
                 tx = _row_to_tx(row)
+                if tx["category_source"] == "user_explicit":
+                    continue
                 combined = " ".join(p for p in (tx["note"], tx["raw_input"]) if p).strip()
                 top_rule = None
                 for rule in kind_rules:

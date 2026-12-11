@@ -249,8 +249,17 @@ class SmartBookkeepingTests(unittest.TestCase):
             "include_text": True,
         }, self.db)
         self.assertFalse(up["created"])
-        self.assertGreaterEqual(up["reclassified_count"], 2)
+        self.assertEqual(up["reclassified_count"], 1)
+        self.assertEqual(up["reclassified_ids"], ["lk-2"])
         self.assertIn("已同步重分类历史匹配流水", up["summary_text"])
+
+        # Manually locked (user_explicit) entries must remain untouched by batch reclassification
+        lk1_after = execute("entries", {"keyword": "lk-1"}, self.db)[0]
+        lk2_after = execute("entries", {"keyword": "lk-2"}, self.db)[0]
+        lk3_after = execute("entries", {"keyword": "lk-3"}, self.db)[0]
+        self.assertEqual((lk1_after["category"], lk1_after["category_source"]), ("娱乐", "user_explicit"))
+        self.assertEqual((lk2_after["category"], lk2_after["subcategory"], lk2_after["category_source"]), ("餐饮", "咖啡饮品", "learned_rule"))
+        self.assertEqual((lk3_after["category"], lk3_after["category_source"]), ("人情", "user_explicit"))
 
         deleted = execute("manage_rules", {"action": "delete", "rule_id": up["rule"]["id"], "include_text": True}, self.db)
         self.assertEqual(deleted["deleted"]["id"], up["rule"]["id"])
